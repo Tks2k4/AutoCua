@@ -1,7 +1,7 @@
 /* =====================================================================
    Connect Device — the Settings section for phone automation. Two options:
-   iPhone (iOS/WebDriverAgent, live) and Android (disabled, future). The iPhone
-   row expands into a device picker + connection state + Connect/Disconnect.
+   iPhone (iOS/WebDriverAgent) and Android (adb + the phone helper). Each
+   row expands into a device picker + connection state + one action.
    Wired by device_connect/device_connect.js. Matches the light settings theme;
    accent green when connected, amber while connecting.
    ===================================================================== */
@@ -12,6 +12,11 @@
 }
 
 /* One selectable platform row (tile-like). */
+/* iOS needs a Mac (Xcode), so on Windows and Linux Connect Device lists the
+   Android phone alone (index.html sets data-host). */
+html:not([data-host="mac"]) #deviceOptioniOS,
+html:not([data-host="mac"]) #devicePaneliOS { display: none; }
+
 .device-option {
     display: flex;
     align-items: center;
@@ -24,7 +29,7 @@
     user-select: none;
     transition: border-color 0.2s ease, background 0.2s ease;
 }
-.device-option:hover:not(.is-disabled) {
+.device-option:hover {
     border-color: rgba(146, 146, 216, 0.55);   /* app accent #9292d8 */
     background: rgba(146, 146, 216, 0.06);
 }
@@ -32,17 +37,6 @@
     border-color: rgba(146, 146, 216, 0.65);
     background: rgba(146, 146, 216, 0.07);
 }
-
-.device-logo {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 22px;
-    height: 22px;
-    flex: 0 0 auto;
-    color: rgba(60, 60, 60, 0.9);
-}
-.device-logo svg { width: 100%; height: 100%; display: block; }
 
 .device-name {
     flex: 1 1 auto;
@@ -62,49 +56,7 @@
 .device-chevron svg { width: 100%; height: 100%; display: block; }
 .device-option.is-open .device-chevron { transform: rotate(90deg); }
 
-/* Android row — disabled, with a hover tooltip ("Added in a future update"). */
-.device-option.is-disabled {
-    cursor: default;
-    opacity: 0.55;
-    background: rgba(0, 0, 0, 0.015);
-    position: relative;
-}
-.device-option.is-disabled .device-logo,
-.device-option.is-disabled .device-name { color: rgba(120, 120, 120, 0.8); }
-
-.device-soon {
-    flex: 0 0 auto;
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 0.03em;
-    text-transform: uppercase;
-    color: rgba(146, 146, 216, 0.9);
-    border: 1px solid rgba(146, 146, 216, 0.4);
-    border-radius: 999px;
-    padding: 2px 8px;
-}
-/* hover tooltip bubble above the disabled row */
-.device-option.is-disabled::after {
-    content: attr(data-tip);
-    position: absolute;
-    right: 12px;
-    bottom: calc(100% + 6px);
-    background: rgba(40, 40, 45, 0.95);
-    color: #fff;
-    font-size: 11.5px;
-    font-weight: 500;
-    white-space: nowrap;
-    padding: 6px 10px;
-    border-radius: 8px;
-    opacity: 0;
-    transform: translateY(4px);
-    pointer-events: none;
-    transition: opacity 0.18s ease, transform 0.18s ease;
-    z-index: 5;
-}
-.device-option.is-disabled:hover::after { opacity: 1; transform: translateY(0); }
-
-/* Expandable iPhone panel — a clean pairing flow in the app's transparent
+/* Expandable device panel — a clean pairing flow in the app's transparent
    theme (no dark console). Just a status line, an optional device/steps block,
    and one action button. */
 .device-panel {
@@ -208,6 +160,30 @@
     transition: transform 0.2s ease;
 }
 .dc-select.is-open .dc-select-chevron { transform: rotate(180deg); }
+
+/* Bundle ID: the dropdowns' box, typed into (click to edit, Enter saves) */
+.dc-bundle { cursor: text; }
+.dc-bundle:focus-within { border-color: rgba(0, 0, 0, 0.28); }
+.dc-bundle.is-invalid { border-color: #c25454; }
+.dc-bundle-input {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    outline: 0;
+    background: transparent;
+    font: inherit;
+    font-size: clamp(12.5px, 1.2vw, 14px);
+    color: rgba(70, 70, 70, 0.95);
+}
+.dc-bundle-input:disabled { color: rgba(140, 140, 140, 0.85); }
+.dc-bundle-icon {
+    width: 14px;
+    height: 14px;
+    flex: 0 0 auto;
+    color: rgba(120, 120, 120, 0.7);
+}
+.dc-bundle:focus-within .dc-bundle-icon { color: rgba(70, 70, 70, 0.9); }
 .dc-select-menu {
     position: absolute;
     top: calc(100% + 6px);
@@ -259,6 +235,22 @@
 .dc-steps ol { margin: 6px 0 0; padding-left: 18px; }
 .dc-steps li { margin: 3px 0; }
 .dc-steps b { color: rgba(60, 60, 60, 0.95); font-weight: 600; }
+/* a command to run in Terminal (WebDriverAgent, adb): selectable, wraps a long path */
+.dc-steps code.dc-cmd {
+    display: block;
+    margin-top: 7px;
+    padding: 7px 9px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: rgba(50, 50, 50, 0.95);
+    background: rgba(255, 255, 255, 0.85);
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    border-radius: 7px;
+    word-break: break-all;
+    user-select: text;
+    -webkit-user-select: text;
+}
 
 /* paired-devices list (paired_devices.json) */
 .dc-paired {
@@ -326,6 +318,9 @@
 .dc-action:hover:not(:disabled) { background: rgba(146, 146, 216, 1); }
 .dc-action:disabled { opacity: 0.5; cursor: not-allowed; }
 .dc-action[hidden] { display: none; }
+/* Yes / No inside the steps card (Install adb): the action button's look, side by side */
+.dc-confirm { display: flex; gap: 8px; margin-top: 10px; }
+.dc-confirm .dc-action { flex: 1; margin: 0; }
 .dc-action.ghost {
     background: transparent;
     color: rgba(120, 120, 120, 0.95);

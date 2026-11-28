@@ -10,7 +10,7 @@ app.py is gone and main.py is the only entry point:
 
 This module is imported ONLY for UI mode, so its import-time bootstrap
 (stdio fixup, banner-mode stdio, the compiled build's embedded open() patch)
-never touches a terminal run. The coder/minion/controller/telegram modules
+never touches a terminal run. The controller/telegram modules
 that did `from app import debug_log, IS_COMPILED, app_data_dir` take their
 try/except fallbacks now. For binary builds, point Nuitka at main.py (or at
 this file); Nuitka follows imports."""
@@ -29,6 +29,7 @@ import platform
 import importlib
 import importlib.util
 import threading
+from AutoCua.utils.errors import error_text
 import queue
 import time
 import shutil
@@ -37,6 +38,15 @@ import tempfile
 import traceback
 from datetime import datetime
 from pathlib import Path
+
+# The app runs as `python -m AutoCua.ui.service` (the desktop shell's backend,
+# relaunch_app), which makes this module __main__. A module that then does
+# `from AutoCua.ui import service` (the Telegram bot, to start a run) would
+# get a SECOND copy of this file, with its own webview_window = None: the
+# run would go, and be saved, but the page would never hear of it. One
+# module, under both names.
+if __name__ == "__main__":
+    sys.modules.setdefault("AutoCua.ui.service", sys.modules[__name__])
 
 from flask import Flask, jsonify, send_from_directory
 if platform.system() == "Linux":
@@ -48,13 +58,27 @@ if platform.system() == "Linux":
 import webview
 
 # Where the user's data lives (AutoCua_data/, outside the install folder).
-from AutoCua import api_key_file, skills_dir, skills_platform, data_root, default_skills
+from AutoCua import read_env, set_env, skills_dir, skills_platform, data_root, default_skills
 from AutoCua import APP_PORT, ENV_APP_PORT
 from AutoCua import data_extraction
 
-# Resumable chat memory + per-chat token tracker. Platform-agnostic, pure-stdlib.
-from AutoCua.agent_conversation.service import conversation
-from AutoCua.memory_compression.memory_tracker import MemoryTracker
+
+class _LazyConversation:
+    """The resumable chat memory (AutoCua/agent_conversation), loaded on first
+    use. It is Rust, part of agent_native, and importing it loads the
+    extension: the process the person started only builds that, never loads
+    it (_prepare_native says why), and it imports this module. Every
+    conversation.<name> call works as it did on the module's own object."""
+
+    def __getattr__(self, name):
+        from AutoCua.agent_conversation.service import conversation as real
+        return getattr(real, name)
+
+
+conversation = _LazyConversation()
+# MemoryTracker (memory_compression, Rust too) is imported where a run makes
+# one, for the same reason.
+
 
 # Markdown -> HTML for everything the agent writes to the user (scratchpad
 # notes, done/exit summaries). The single place that formatting happens.
@@ -65,7 +89,7 @@ from AutoCua.ui.markdown import render as md_render, render_notes as md_render_n
 from AutoCua.utils import agent_glow
 # Every Computer use run is recorded (the main screen) into
 # AutoCua_data/recordings, on every machine run_recorder.supported() says can;
-# when it ends the video is compressed and shown in the screen box. Web use and
+# when it ends the video is compressed and shown in the screen box. Browser and
 # iOS runs are not: their screen box goes once the task is done.
 from AutoCua.utils import run_recorder
 from AutoCua.utils import video_compress
@@ -99,14 +123,9 @@ else:
 # Build / process flags + debug logging (compiled binary only)
 # =============================================================================
 IS_COMPILED = getattr(sys, 'frozen', False) or '__compiled__' in dir()
-IS_CLI_SUBPROCESS = "--cli-mode" in sys.argv
 # Any re-exec of AutoCua.exe that must NOT clobber the parent's debug log / wipe
-# the parent's scratchpad (--cli-mode / --minion-mode / --banner-mode).
-IS_SECONDARY_PROCESS = (
-    IS_CLI_SUBPROCESS
-    or "--banner-mode" in sys.argv
-    or "--minion-mode" in sys.argv
-)
+# the parent's scratchpad (--banner-mode).
+IS_SECONDARY_PROCESS = "--banner-mode" in sys.argv
 # Started by the Chromium desktop shell (AutoCua/desktop/main.js): this
 # process is the backend only, and the window belongs to the shell (see
 # DesktopWindow).
@@ -124,7 +143,7 @@ MACOS_BUNDLE_ID = "com.ashishyadav.AutoCua"
 
 
 def app_data_dir() -> Path:
-    """Root for cli_agent_result/ + cli_minion_result/ + settings/chats in the
+    """Root for cli_agent_result/ + settings/chats in the
     binary build. Compiled: ~/Library/Application Support/AutoCua (macOS) /
     %LOCALAPPDATA%/AutoCua (Windows). Dev: the repo root (where app.py lives)."""
     if IS_COMPILED:
@@ -274,7 +293,10 @@ _LOCAL_ORIGINS = (f'http://127.0.0.1:{APP_PORT}', f'http://localhost:{APP_PORT}'
 # start URL (_start_url): the answer sets it as a cookie that the page sends
 # with every /api/ call (its videos too). The desktop shell's own event stream
 # sends it as a header (AutoCua/desktop/main.js).
-_API_TOKEN = secrets.token_urlsafe(32)
+# The desktop shell (AutoCua/desktop/main.js) makes it and hands it over in
+# AUTOCUA_API_TOKEN, taken out of the environment here so nothing started
+# from this process inherits it; without the shell this process makes it.
+_API_TOKEN = os.environ.pop("AUTOCUA_API_TOKEN", "") or secrets.token_urlsafe(32)
 _TOKEN_COOKIE = 'autocua_token'
 _TOKEN_HEADER = 'X-AutoCua-Token'
 
@@ -322,7 +344,8 @@ def _block_foreign_requests():
     if not api and _token_ok(request.args.get('token')):
         # The window's first load: the token becomes its cookie, and the
         # window goes on to the clean URL, so the token leaves its address.
-        response = redirect(request.path)
+        # A path on this host, one leading slash (as Werkzeug builds request.path).
+        response = redirect('/' + request.path.lstrip('/'))
         response.set_cookie(_TOKEN_COOKIE, _API_TOKEN, path='/api',
                             httponly=True, samesite='Strict')
         return response
@@ -346,11 +369,11 @@ def get_platform_path(pkg=None):
 
 # run_pkg -> the per-chat mode marker saved with the session. One map, because
 # the stamp and the lock message have to agree: a chat stamped 'computer' can
-# only ever be reopened as Computer use, so stamping a web run wrong locks it
-# out of Web use permanently. "shell" is not here — that axis is its own marker,
-# set by run_shell_task, and shares the desktop pkg.
-_PKG_MODE = {'ios': 'mobile', 'web': 'web'}
-_MODE_LABEL = {'mobile': 'Mobile use', 'web': 'Web use', 'computer': 'Computer use'}
+# only ever be reopened as Computer use, so stamping a browser run wrong locks it
+# out of Browser permanently. "coder" is not here — that axis is its own marker,
+# set by run_coder_task, and shares the desktop pkg.
+_PKG_MODE = {'ios': 'mobile', 'android': 'mobile', 'browser': 'browser'}
+_MODE_LABEL = {'mobile': 'Mobile use', 'browser': 'Browser', 'computer': 'Computer use'}
 
 
 def agent_mode_for(pkg):
@@ -385,7 +408,7 @@ def clean_scratchpad():
                 else:
                     item.unlink()
 
-        # Shell-use conversation channel files leak only on an app crash (the
+        # Coder conversation channel files leak only on an app crash (the
         # run's finally deletes them); durable memory lives in agent_conversation,
         # so sweeping the whole folder at startup is always safe.
         shell_hist = app_data_dir() / "cli_shell_history"
@@ -883,9 +906,25 @@ def get_llm_providers():
         except ModuleNotFoundError:
             cerebras_models = None
         try:
+            requesty_models = importlib.import_module(f"{base}.requesty.view").MODEL_MAPPINGS
+        except ModuleNotFoundError:
+            requesty_models = None
+        try:
             aws_models = importlib.import_module(f"{base}.aws.view").MODEL_MAPPINGS
         except ModuleNotFoundError:
             aws_models = None
+        try:
+            hcompany_models = importlib.import_module(f"{base}.hcompany.view").MODEL_MAPPINGS
+        except ModuleNotFoundError:
+            hcompany_models = None
+        # Ollama lists the models pulled on this machine (listed_models asks
+        # it), so any failure there, not only a missing module, must drop
+        # just this provider.
+        try:
+            ollama_models = importlib.import_module(f"{base}.ollama.view").listed_models()
+        except Exception:
+            debug_exception("get_llm_providers: ollama")
+            ollama_models = None
 
         def format_models(mappings):
             return [{
@@ -905,8 +944,14 @@ def get_llm_providers():
             providers.append({'id': 'together', 'name': 'together', 'models': format_models(together_models)})
         if cerebras_models:
             providers.append({'id': 'cerebras', 'name': 'cerebras', 'models': format_models(cerebras_models)})
+        if requesty_models:
+            providers.append({'id': 'requesty', 'name': 'requesty', 'models': format_models(requesty_models)})
         if aws_models:
             providers.append({'id': 'aws', 'name': 'aws', 'models': format_models(aws_models)})
+        if hcompany_models:
+            providers.append({'id': 'hcompany', 'name': 'hcompany', 'models': format_models(hcompany_models)})
+        if ollama_models:
+            providers.append({'id': 'ollama', 'name': 'ollama', 'models': format_models(ollama_models)})
         return providers
     except Exception:
         debug_exception("get_llm_providers")
@@ -922,56 +967,32 @@ PROVIDER_KEY_MAP = {
     'perplexity': 'PERPLEXITY_API_KEY',
     'together': 'TOGETHER_API_KEY',
     'cerebras': 'CEREBRAS_API_KEY',
+    'requesty': 'REQUESTY_API_KEY',
     'aws': 'AWS_API_KEY',
+    'hcompany': 'HCOMPANY_API_KEY',
+    # Web-search key for the `web` tool on providers without native search (not an LLM provider).
+    'specstream': 'SPECSTREAM_API_KEY',
 }
 
-# Extra keys stored in the same api_key.txt
+# Providers that run without a key (a model on this machine), so the app
+# offers them with none saved. Not in PROVIDER_KEY_MAP, whose values are the
+# key names written to the .env and shown as key rows in Settings.
+KEYLESS_PROVIDERS = ('ollama',)
+
+# Extra keys stored in the same .env
 EXTRA_KEYS = ['VERTEX_PROJECT_ID', 'VERTEX_LOCATION']
 
 
-def get_api_key_file():
-    """Path to api_key.txt — AutoCua_data/api_key/, OUTSIDE the install folder so
-    an uninstall/reinstall no longer wipes every API key. Shared across
-    platforms; resolved in AutoCua/__init__.py so the Settings panel, the
-    Telegram bot and the llm_provider can't disagree about it."""
-    return api_key_file()
-
-
 def read_api_keys():
-    """Read api_key.txt and return dict of provider -> key value"""
-    key_file = get_api_key_file()
-    all_key_names = list(PROVIDER_KEY_MAP.values()) + EXTRA_KEYS
-    keys = {k: '' for k in all_key_names}
-    if key_file.exists():
-        try:
-            with open(key_file, 'r', encoding='utf-8') as f:
-                for line in f:
-                    line = line.strip()
-                    if '=' in line:
-                        name, _, value = line.partition('=')
-                        # Keep every key (e.g. TELEGRAM_BOT_TOKEN) so unmanaged
-                        # entries survive a read-modify-write cycle.
-                        keys[name] = value
-        except Exception:
-            debug_exception("read_api_keys")
-    return keys
-
-
-def write_api_keys(keys):
-    """Write dict of key names -> values to api_key.txt"""
-    key_file = get_api_key_file()
+    """Every key name the Settings panel shows ('' when unset), plus whatever
+    else the .env sets, from the one .env (AutoCua.env_file): the file you
+    edit by hand is the file the Settings panel writes."""
+    keys = {k: '' for k in list(PROVIDER_KEY_MAP.values()) + EXTRA_KEYS}
     try:
-        key_file.parent.mkdir(parents=True, exist_ok=True)
-        all_key_names = list(PROVIDER_KEY_MAP.values()) + EXTRA_KEYS
-        # Preserve any unmanaged keys (e.g. TELEGRAM_*) written elsewhere.
-        extra = [k for k in keys if k not in all_key_names]
-        with open(key_file, 'w', encoding='utf-8') as f:
-            for name in all_key_names:
-                f.write(f"{name}={keys.get(name, '')}\n")
-            for name in extra:
-                f.write(f"{name}={keys.get(name, '')}\n")
+        keys.update(read_env())
     except Exception:
-        debug_exception("write_api_keys")
+        debug_exception("read_api_keys")
+    return keys
 
 
 # Persisted last-used selection (provider + model). Lives alongside the chat
@@ -1026,6 +1047,9 @@ def get_provider_api_key(provider):
 webview_window = None
 active_agent_stop_event = None
 active_agent_session_id = None
+# The thread of the run going on (start-agent or start-coder), so a task from
+# elsewhere (Telegram) can tell the app is busy.
+_run_thread = None
 # The newest run's id. Unlike active_agent_session_id, Stop and New chat leave
 # it alone: an older run's late video must never land on a newer run's turn.
 _latest_run_id = None
@@ -1231,7 +1255,7 @@ def desktop_events():
 def raise_app_window():
     """Bring the desktop app back in front of whatever just took the screen.
 
-    Web use only, and only once per run: Chrome is launched --start-maximized
+    Browser only, and only once per run: Chrome is launched --start-maximized
     from inside the browser agent's constructor, so it lands on top of the app
     the moment a run starts. The browser is not what the user is meant to watch
     here — the annotated viewport streams into the image panel above, mark
@@ -1481,10 +1505,10 @@ def api_app_quit():
 
 
 # =============================================================================
-# Flask route — iOS setup UI (Settings → Connect Device → iPhone)
+# Flask route — iOS setup backend (Settings → Connect Device → iPhone)
 # Runs the existing ios_connector/setup.py server (the full sign/build/install/
-# trust tool with Add Apple Account, team + device select, build console) and
-# hands its URL to the frontend, which shows setup.py's index.html in an iframe.
+# trust tool with Add Apple Account, team + device select, live build stream) and
+# hands its URL to the frontend, whose Connect Device panel talks to it directly.
 # We do NOT reimplement any of that flow.
 # =============================================================================
 @app.route('/api/ios/setup-server', methods=['POST'])
@@ -1513,6 +1537,43 @@ def api_ios_paired():
     except Exception:
         debug_exception("api_ios_paired")
         return jsonify({"devices": []})
+
+
+@app.route('/api/ios/bundle-prefix', methods=['GET'])
+def api_ios_bundle_prefix():
+    """The bundle ID prefix for Settings > Connect Device > iPhone > Bundle ID:
+    `prefix`, the one the person set (IOS_BUNDLE_ID_PREFIX in the .env, "" when
+    none), and `default`, the one pairing uses without it, for the Apple team
+    `team` (com.AutoCua.<team ID>; session.bundle_prefix says why)."""
+    from flask import request
+    try:
+        from AutoCua.ios_connector.session import user_bundle_prefix, default_bundle_prefix
+        team = (request.args.get('team') or '').strip() or None
+        return jsonify({"prefix": user_bundle_prefix(), "default": default_bundle_prefix(team)})
+    except Exception:
+        debug_exception("api_ios_bundle_prefix")
+        return jsonify({"error": "Could not read the bundle ID"}), 500
+
+
+@app.route('/api/ios/bundle-prefix', methods=['POST'])
+def api_ios_bundle_prefix_save():
+    """Save the bundle ID prefix as IOS_BUNDLE_ID_PREFIX in the .env. Empty goes
+    back to the default; the next pairing signs with it. Answers as the GET
+    does, for the Apple team `team`."""
+    from flask import request
+    try:
+        data = request.get_json(silent=True) or {}
+        prefix = str(data.get('prefix') or '').strip()
+        team = str(data.get('team') or '').strip() or None
+        from AutoCua.ios_connector.session import (user_bundle_prefix, default_bundle_prefix,
+                                                   valid_bundle_prefix, BUNDLE_PREFIX_VAR)
+        if prefix and not valid_bundle_prefix(prefix):
+            return jsonify({"error": "Use letters, digits, - and . only, like com.yourname"}), 400
+        set_env({BUNDLE_PREFIX_VAR: prefix})
+        return jsonify({"ok": True, "prefix": user_bundle_prefix(), "default": default_bundle_prefix(team)})
+    except Exception:
+        debug_exception("api_ios_bundle_prefix_save")
+        return jsonify({"error": "Could not save the bundle ID"}), 500
 
 
 @app.route('/api/ios/paired/add', methods=['POST'])
@@ -1550,7 +1611,9 @@ def api_ios_activate():
     try:
         data = request.get_json(silent=True) or {}
         from AutoCua.ios_connector.session import wda_session
-        return jsonify(wda_session.activate(data.get("udid")))
+        # The chat box's Wireless / Wired toggle: Wi-Fi through Xcode, or the cable
+        link = data.get("link")
+        return jsonify(wda_session.activate(data.get("udid"), link=link if link in ("wireless", "wired") else None))
     except Exception:
         debug_exception("api_ios_activate")
         return jsonify({"ok": False, "state": "error", "error": "activate failed"}), 500
@@ -1579,6 +1642,142 @@ def api_ios_deactivate():
 
 
 # =============================================================================
+# Flask routes — Android phone (Settings → Connect Device → Android, and the
+# chat box's Android pick), the iPhone's steps for an Android phone.
+# paired_devices.json (android_connector) lists the phones Settings connected.
+# Connect reads the phone, starts its helper and reads one screen through it,
+# then stops it; the Android pick in the chat box starts it for the run.
+# Nothing is installed on the phone.
+# =============================================================================
+@app.route('/api/android/detect', methods=['GET'])
+def api_android_detect():
+    """The phones on USB, ready or not, for Settings' Device menu. With no adb
+    on this computer it says so first, with whether Settings may offer Install
+    adb, before anything could ask y/N on a terminal nobody is watching."""
+    try:
+        from AutoCua.android_connector.adb import ARCHIVES, FETCH, OWN_ADB
+        if not (shutil.which("adb") or OWN_ADB.is_file()):
+            # Google builds adb for macOS, Windows and Linux on x86_64 only
+            google_has = sys.platform in ARCHIVES and not (
+                sys.platform == "linux" and platform.machine() != "x86_64")
+            return jsonify({"ok": False, "devices": [], "adb": False, "command": FETCH,
+                            "can_install": google_has and not IS_COMPILED,
+                            "error": "adb is not installed on this computer"})
+        from AutoCua.android_connector.session import phones
+        return jsonify({"ok": True, "devices": phones()})
+    except Exception as e:
+        debug_exception("api_android_detect")
+        return jsonify({"ok": False, "devices": [], "error": error_text(e)})
+
+
+@app.route('/api/android/install-adb', methods=['POST'])
+def api_android_install_adb():
+    """Settings → Android's Install adb, after its Yes. Nothing is downloaded
+    in the app: only a terminal can say yes (android_connector/adb.py). This
+    clears the start's remembered no (_ADB_NOT_NOW) and says to start AutoCua
+    again from the terminal, which then asks today's y/N (_offer_adb). The
+    page closes the app right after (/api/app/quit)."""
+    if _run_thread is not None and _run_thread.is_alive():
+        return jsonify({"ok": False, "error": "AutoCua is busy with a task: try again once it is done"}), 409
+    from AutoCua.android_connector.adb import FETCH
+    try:
+        (data_root() / _ADB_NOT_NOW).unlink(missing_ok=True)
+    except Exception:
+        debug_exception("install-adb marker")
+    message = "Start AutoCua again from the terminal and answer y to install adb"
+    print(f"📱 {message}. Or run:  {FETCH}", flush=True)
+    return jsonify({"ok": True, "message": message, "command": FETCH})
+
+
+@app.route('/api/android/connect', methods=['POST'])
+def api_android_connect():
+    """Settings' Connect: check the phone and its helper, then remember it."""
+    from flask import request
+    try:
+        data = request.get_json(silent=True) or {}
+        serial = data.get("serial")
+        if not serial:
+            return jsonify({"ok": False, "error": "No phone picked"})
+        from AutoCua.android_connector.session import android_session, add_paired
+        res = android_session.confirm(serial, keep=False)
+        if not res.get("ok"):
+            return jsonify(res)
+        return jsonify({"ok": True, "devices": add_paired(serial, data.get("name") or res.get("model"),
+                                                          data.get("version"))})
+    except Exception:
+        debug_exception("api_android_connect")
+        return jsonify({"ok": False, "error": "connect failed"}), 500
+
+
+@app.route('/api/android/paired', methods=['GET'])
+def api_android_paired():
+    """The phones Settings connected (for Settings and the Android pick)."""
+    try:
+        from AutoCua.android_connector.session import paired_devices
+        return jsonify({"devices": paired_devices()})
+    except Exception:
+        debug_exception("api_android_paired")
+        return jsonify({"devices": []})
+
+
+@app.route('/api/android/paired/remove', methods=['POST'])
+def api_android_paired_remove():
+    """Forget a phone (Settings' × button)."""
+    from flask import request
+    try:
+        data = request.get_json(silent=True) or {}
+        from AutoCua.android_connector.session import remove_paired
+        return jsonify({"ok": True, "devices": remove_paired(data.get("serial"))})
+    except Exception:
+        debug_exception("api_android_paired_remove")
+        return jsonify({"ok": False}), 500
+
+
+@app.route('/api/android/activate', methods=['POST'])
+def api_android_activate():
+    """Android pick ON: the helper on the newest connected phone, the way the
+    chat box's Wireless / Wired toggle says ({"link": "wireless" | "wired"})."""
+    from flask import request
+    try:
+        from AutoCua.android_connector.session import android_session
+        link = (request.get_json(silent=True) or {}).get("link")
+        return jsonify(android_session.confirm(keep=True, link=link if link in ("wireless", "wired") else None))
+    except Exception:
+        debug_exception("api_android_activate")
+        return jsonify({"ok": False, "state": "error", "error": "activate failed"}), 500
+
+
+@app.route('/api/android/deactivate', methods=['POST'])
+def api_android_deactivate():
+    """Android pick OFF: stop the helper."""
+    _release_android()
+    return jsonify({"ok": True})
+
+
+@app.route('/api/phone-link', methods=['POST'])
+def api_phone_link():
+    """The chat box's Wireless / Wired toggle ({"link": "wireless" | "wired"}),
+    for computer use's phone sub-agents (universal_tool/android_agent and
+    mac's ios_agent.py): they look for the phone at the start of every
+    request, over the Wi-Fi only with Wireless, the cable only with Wired
+    (the connectors' WIRELESS). The page sends it on every flip and once when
+    it loads, so the app and the toggle agree. Mobile use's own pick carries
+    its link itself (/api/android/activate, /api/ios/activate)."""
+    from flask import request
+    link = (request.get_json(silent=True) or {}).get("link")
+    if link not in ("wireless", "wired"):
+        return jsonify({"ok": False, "error": "link must be 'wireless' or 'wired'"}), 400
+    from AutoCua.android_connector import session as android_connector
+    android_connector.WIRELESS = link == "wireless"
+    try:
+        from AutoCua.ios_connector import session as ios_connector
+        ios_connector.WIRELESS = link == "wireless"
+    except Exception:
+        debug_exception("api_phone_link ios")   # ios_agent is the Mac's; the Android side is set
+    return jsonify({"ok": True, "link": link})
+
+
+# =============================================================================
 # Flask routes — providers / keys / settings / vertex
 # =============================================================================
 @app.route('/api/providers', methods=['GET'])
@@ -1598,28 +1797,52 @@ def get_keys_status():
         status = {}
         for provider_id, env_name in PROVIDER_KEY_MAP.items():
             status[provider_id] = bool(keys.get(env_name, ''))
+        # Nothing to set up, so always usable; a stopped Ollama is reported
+        # by the run itself, with what to do.
+        for provider_id in KEYLESS_PROVIDERS:
+            status[provider_id] = True
         return jsonify(status)
     except Exception:
         debug_exception("get_keys_status")
         return jsonify({})
 
 
+@app.route('/api/ollama/status', methods=['GET'])
+def get_ollama_status():
+    """Ollama's row in Settings: whether an Ollama answers (at OLLAMA_HOST,
+    else this machine) and the pulled models that can call tools, by the
+    names the model pickers show."""
+    try:
+        from AutoCua.llm_provider.ollama import service as ollama, view as ollama_view
+        host = ollama.base_url()
+        if not ollama.reachable():
+            return jsonify({'running': False, 'host': host, 'models': []})
+        models = [ollama_view.get_model_info(name).get('display_name', name)
+                  for name, _caps in ollama.pulled_models()]
+        return jsonify({'running': True, 'host': host, 'models': models})
+    except Exception:
+        debug_exception("get_ollama_status")
+        return jsonify({'running': False, 'host': '', 'models': []})
+
+
 @app.route('/api/keys/save', methods=['POST'])
 def save_api_key():
-    """Save a single provider's API key to file"""
+    """Save a single provider's API key into the .env (one line)"""
     from flask import request
     try:
         data = request.get_json()
         provider = data.get('provider')
-        key_value = data.get('key', '')
+        # Stripped, as the old key file's readers did: a key pasted with a
+        # space or line break around it must not be saved with it.
+        key_value = (data.get('key') or '').strip()
 
         env_name = PROVIDER_KEY_MAP.get(provider)
         if not env_name:
             return jsonify({'error': 'Unknown provider'}), 400
 
-        keys = read_api_keys()
-        keys[env_name] = key_value
-        write_api_keys(keys)
+        # set_env changes this one line in one locked write: one Save click
+        # sends a request per key, and none drops another's change.
+        set_env({env_name: key_value})
         return jsonify({'status': 'saved'})
     except Exception:
         debug_exception("save_api_key")
@@ -1628,7 +1851,7 @@ def save_api_key():
 
 @app.route('/api/keys/delete', methods=['POST'])
 def delete_api_key():
-    """Delete a single provider's API key from file"""
+    """Delete a single provider's API key from the .env (its line stays, empty)"""
     from flask import request
     try:
         data = request.get_json()
@@ -1638,9 +1861,7 @@ def delete_api_key():
         if not env_name:
             return jsonify({'error': 'Unknown provider'}), 400
 
-        keys = read_api_keys()
-        keys[env_name] = ''
-        write_api_keys(keys)
+        set_env({env_name: ''})
         return jsonify({'status': 'deleted'})
     except Exception:
         debug_exception("delete_api_key")
@@ -1676,6 +1897,15 @@ def save_last_selection():
         return jsonify({'error': 'Failed to save'}), 500
 
 
+@app.route('/api/chrome', methods=['GET'])
+def get_chrome_status():
+    """Whether Google Chrome is installed, for the popup the page shows on
+    start while it is not (AutoCua never downloads it, utils/chrome.py).
+    Checked on every call, so installing Chrome counts at the next start."""
+    from AutoCua.utils.chrome import POPUP, find_chrome
+    return jsonify({'installed': find_chrome() is not None, 'message': POPUP})
+
+
 @app.route('/api/vertex/status', methods=['GET'])
 def get_vertex_status():
     """Return current Vertex AI config (project_id and location)"""
@@ -1692,17 +1922,14 @@ def get_vertex_status():
 
 @app.route('/api/vertex/save', methods=['POST'])
 def save_vertex_config():
-    """Save Vertex AI project ID and location to api_key.txt"""
+    """Save Vertex AI project ID and location into the .env, in one write"""
     from flask import request
     try:
         data = request.get_json()
-        project_id = data.get('project_id', '')
-        location = data.get('location', 'global')
+        project_id = (data.get('project_id') or '').strip()
+        location = (data.get('location', 'global') or '').strip()
 
-        keys = read_api_keys()
-        keys['VERTEX_PROJECT_ID'] = project_id
-        keys['VERTEX_LOCATION'] = location
-        write_api_keys(keys)
+        set_env({'VERTEX_PROJECT_ID': project_id, 'VERTEX_LOCATION': location})
         return jsonify({'status': 'saved'})
     except Exception:
         debug_exception("save_vertex_config")
@@ -1804,7 +2031,7 @@ def send_todo_to_frontend(payload):
 
 
 # The words save_run puts in front of every done message
-# (agent_conversation/service.py _terminal_message). A Shell use terminal shows
+# (agent_conversation/service.py _terminal_message). A Coder terminal shows
 # the answer itself, as it showed it live, without them.
 _DONE_PREFIX = re.compile(r'^(Task completed|Agent stopped before completing|'
                           r'Agent terminated \(error / provider\)):\s*')
@@ -1813,8 +2040,8 @@ _DONE_PREFIX = re.compile(r'^(Task completed|Agent stopped before completing|'
 def _render_exchange_html(exchanges):
     """Add task_html/done_html (rendered Markdown) to each exchange row, in
     place, plus answer_html: the done message without its saved prefix. The
-    shape the reopen view consumes (chat.js -> showRunReply, and Shell use's
-    terminal through cliShellHistory)."""
+    shape the reopen view consumes (chat.js -> showRunReply, and Coder's
+    terminal through cliCoderHistory)."""
     for x in (exchanges or []):
         if isinstance(x, dict):
             done = x.get('done_message', '') or ''
@@ -1879,7 +2106,7 @@ def _js_id(value):
 
 def send_cli_event_to_frontend(event_type, *args):
     """Forward CLI agent streaming events to the frontend (window.cli*()), and
-    the browser / iOS sub-agents' live view to their boxes (window.subAgents)."""
+    the browser / iOS / Android sub-agents' live view to their boxes (window.subAgents)."""
     global webview_window
     if not webview_window:
         return
@@ -1910,7 +2137,7 @@ def send_cli_event_to_frontend(event_type, *args):
             status = _js_escape(args[1] if len(args) > 1 else "complete")
             raw_summary = args[2] if len(args) > 2 else ""
             summary = _js_escape(raw_summary)
-            # The summary IS the coder's done message. Shell use shows it under
+            # The summary IS the coder's done message. Coder shows it under
             # the terminal the moment the run ends, rendered by the same
             # markdown.py pass a reopened chat's done_html gets.
             summary_html = _js_escape(md_render(raw_summary or ""))
@@ -1923,26 +2150,26 @@ def send_cli_event_to_frontend(event_type, *args):
             webview_window.evaluate_js(
                 f"window.cliTaskTodo && window.cliTaskTodo('{task_id}', '{todo_payload}')"
             )
-        elif event_type == "minion_start":
+        elif event_type == "subagent_start":
             parent_task_id = _js_escape(args[0] if len(args) > 0 else "")
             task_id = _js_escape(args[1] if len(args) > 1 else "")
             query = _js_escape(args[2] if len(args) > 2 else "")
             webview_window.evaluate_js(
-                f"window.cliMinionStart && window.cliMinionStart('{parent_task_id}', '{task_id}', '{query}')"
+                f"window.cliSubagentStart && window.cliSubagentStart('{parent_task_id}', '{task_id}', '{query}')"
             )
-        elif event_type == "minion_end":
+        elif event_type == "subagent_end":
             task_id = _js_escape(args[0] if len(args) > 0 else "")
             status = _js_escape(args[1] if len(args) > 1 else "complete")
             summary = _js_escape(args[2] if len(args) > 2 else "")
             webview_window.evaluate_js(
-                f"window.cliMinionEnd && window.cliMinionEnd('{task_id}', '{status}', '{summary}')"
+                f"window.cliSubagentEnd && window.cliSubagentEnd('{task_id}', '{status}', '{summary}')"
             )
-        elif event_type == "minion_line":
+        elif event_type == "subagent_line":
             task_id = _js_escape(args[0] if len(args) > 0 else "")
             line = _js_escape(args[1] if len(args) > 1 else "")
             stream = _js_escape(args[2] if len(args) > 2 else "out")
             webview_window.evaluate_js(
-                f"window.cliMinionLine && window.cliMinionLine('{task_id}', '{line}', '{stream}')"
+                f"window.cliSubagentLine && window.cliSubagentLine('{task_id}', '{line}', '{stream}')"
             )
         elif event_type == "pill_web_loading_start":
             task_id = _js_escape(args[0] if len(args) > 0 else "")
@@ -1954,7 +2181,7 @@ def send_cli_event_to_frontend(event_type, *args):
             webview_window.evaluate_js(
                 f"window.cliPillWebLoadingEnd && window.cliPillWebLoadingEnd('{task_id}')"
             )
-        # A browser / iOS sub-agent's box in the chat, keyed by its sub-agent
+        # A browser / iOS / Android sub-agent's box in the chat, keyed by its sub-agent
         # id. Its watcher in the controller relays what the child writes.
         elif event_type == "sub_start":
             agent_id = _js_id(args[0] if len(args) > 0 else None)
@@ -2047,10 +2274,24 @@ def recording_video(name):
 def start_agent():
     """Start the agent with the provided provider, model, and task"""
     from flask import request
-    global active_agent_stop_event, active_agent_session_id, _latest_run_id
+    return _start_agent_run(request.get_json() or {})
+
+
+def _start_agent_run(data, via=None, hooks=None):
+    """The run behind /api/start-agent, so a task from elsewhere (the Telegram
+    bot) starts the same way and the page shows it as a sent message. data:
+    the chat box's fields (provider, model, task, session_id, mode, os,
+    speed). via: where the task came from, named on the message's pill; the
+    page is told the run started (window.remoteRunStarted), since it did not
+    send it. hooks: {"text", "cli", "done"}, the caller's own callbacks beside
+    the page's (the bot's banner, and its reply to the phone: done(outcome,
+    chat session id)). Returns the route's response."""
+    global active_agent_stop_event, active_agent_session_id, _latest_run_id, _run_thread
 
     try:
-        data = request.get_json()
+        hooks = hooks or {}
+        if via and _run_thread is not None and _run_thread.is_alive():
+            return jsonify({'error': 'AutoCua is busy with another task'}), 409
         provider = data.get('provider')
         model = data.get('model')
         task = data.get('task')
@@ -2059,16 +2300,34 @@ def start_agent():
         if not all([provider, model, task]):
             return jsonify({'error': 'Missing provider, model, or task'}), 400
 
-        # ── Agent mode: mobile+ios runs the iOS agent; anything else = host desktop ──
+        # ── Agent mode: mobile+ios runs the iOS agent, mobile+android the Android
+        # agent; anything else = host desktop ──
         agent_mode = (data.get('mode') or 'computer').strip().lower()
         device_os = (data.get('os') or '').strip().lower()
         speed = (data.get('speed') or 'quality').strip().lower()   # ⚡/✨ toggle
+        # AutoCua SB (the chat box's picker, sb_toggle.js): Computer use works on
+        # a second desktop of its own (AutoCua/CUA_Sandbox/windows), so the
+        # user keeps their screen, mouse and keyboard. Only Windows has one
+        # so far: anywhere else the run is refused, never run on the screen.
+        sb_asked = (data.get('control') or '').strip().lower() == 'sandbox'
+        sb_run = agent_mode == 'computer' and sb_asked
+        if sb_run and not IS_WINDOWS:
+            return jsonify({'error': 'AutoCua SB runs on Windows only for now. '
+                                     'Pick Full control to run on this computer.'}), 400
+        # The strip shows the picker in Browser too, and the browser agent's
+        # window would take the user's screen: refused the same way.
+        if sb_asked and agent_mode == 'browser':
+            return jsonify({'error': 'AutoCua SB works with Computer use only for now. '
+                                     'Pick Full control to run Browser.'}), 400
         run_pkg = ('ios' if (agent_mode == 'mobile' and device_os == 'ios')
-                   else 'web' if agent_mode == 'web'
+                   else 'android' if (agent_mode == 'mobile' and device_os == 'android')
+                   else 'browser' if agent_mode == 'browser'
                    else PLATFORM_PKG)
-        # Every Computer use run is recorded, on a machine that can (not Web use
+        # Every Computer use run is recorded, on a machine that can (not Browser
         # or iOS: their screen box goes once the task is done).
-        record = agent_mode == 'computer' and run_recorder.supported()
+        # Not AutoCua SB yet: the recorder films the user's screen, where that
+        # agent does not work.
+        record = agent_mode == 'computer' and run_recorder.supported() and not sb_run
         # The run's package folder — the todo/milestone watchers and resets below
         # must follow the agent that actually runs, not the host desktop package.
         run_pkg_path = get_platform_path(run_pkg)
@@ -2088,11 +2347,11 @@ def start_agent():
         # so a reopened chat restores where memory was.
         _sess = conversation.get_session(chat_session_id) or {}
 
-        # Per-chat mode lock, shell axis FIRST: a chat owned by Shell use never
-        # runs the main agent. run_pkg alone can't catch this — shell chats
+        # Per-chat mode lock, coder axis FIRST: a chat owned by Coder never
+        # runs the main agent. run_pkg alone can't catch this — coder chats
         # share the desktop PLATFORM_PKG — hence the dedicated agent_mode marker.
-        if (_sess.get("agent_mode") or "") == "shell":
-            return jsonify({'error': 'This chat is locked to Shell use — open a new chat to switch mode'}), 400
+        if (_sess.get("agent_mode") or "") == "coder":
+            return jsonify({'error': 'This chat is locked to Coder — open a new chat to switch mode'}), 400
 
         # Per-chat mode lock: a chat that already ran in one mode only accepts
         # that mode (the UI greys the other option; this is the backstop).
@@ -2108,9 +2367,10 @@ def start_agent():
         if prior_history is not None and saved_pkg and saved_pkg != run_pkg:
             prior_history = None
 
+        from AutoCua.memory_compression.memory_tracker import MemoryTracker
         token_tracker = MemoryTracker(initial_context=_sess.get("context_tokens", 0))
 
-        # Memory-bar push — shared factory (Shell use builds the identical
+        # Memory-bar push — shared factory (Coder builds the identical
         # sender around its own tracker).
         send_token_to_frontend = _make_token_sender(token_tracker)
 
@@ -2153,10 +2413,10 @@ def start_agent():
                 # events CLOSE the coder card and unpin the stage, so they must
                 # land even for a retired run - otherwise the terminal is stuck
                 # mid-run forever. Keyed by task_id, so a stale one is a no-op.
-                # A browser / iOS sub-agent's box closes the same way (sub_end),
+                # A browser / iOS / Android sub-agent's box closes the same way (sub_end),
                 # but its id is a small number a newer run can use again, so it
                 # stops once a newer run is on (sending it cleared the old boxes).
-                if (event_type in ("task_end", "await_end", "minion_end") or run_is_current()
+                if (event_type in ("task_end", "await_end", "subagent_end") or run_is_current()
                         or (event_type == "sub_end" and active_agent_session_id is None)):
                     send_cli_event_to_frontend(event_type, *args)
 
@@ -2230,7 +2490,7 @@ def start_agent():
                 # try, so the finally below always ends the video.
                 if record:
                     recorder = run_recorder.start(
-                        webview_window, 'web' if run_pkg == 'web' else 'computer',
+                        webview_window, 'browser' if run_pkg == 'browser' else 'computer',
                         on_done=_recording_done(current_session_id, chat_session_id))
                     if recorder:
                         _run_recorders[current_session_id] = recorder
@@ -2239,43 +2499,87 @@ def start_agent():
                         if not run_is_current():
                             _stop_run_recording(current_session_id, tail=1.0)
                 # Desktop says an agent is driving: lavender cursor + edge glow.
-                # Computer use only — web and iOS runs don't drive this desktop.
+                # Computer use only — browser and iOS runs don't drive this desktop.
                 # Inside the try, so the finally below always takes it back —
                 # on completion, on error, and on Stop.
-                if run_pkg == PLATFORM_PKG:
+                # Not AutoCua SB: that agent does not drive this desktop.
+                if run_pkg == PLATFORM_PKG and not sb_run:
                     agent_glow.start()
-                # The browser agent is the Rust extension (AutoCua/web/agent
-                # holds .rs, not .py): its AgentService is re-exported from the
-                # package facade. iOS is agent/iphone_use; mac, windows and linux are agent/computer_use.
+                # The browser and Android agents are Rust extensions
+                # (AutoCua/browser/agent and AutoCua/android/agent hold .rs, not .py):
+                # their AgentService is re-exported from the package facade. iOS
+                # is agent/iphone_use (Rust too, under its old name). Computer use
+                # is AutoCua/computer, one agent for macOS, Windows and Linux.
                 AgentService = importlib.import_module(
-                    "AutoCua.web.agent" if run_pkg == 'web'
+                    "AutoCua.browser.agent" if run_pkg == 'browser'
+                    else "AutoCua.android.agent" if run_pkg == 'android'
                     else "AutoCua.ios.agent.iphone_use.service" if run_pkg == 'ios'
-                    else f"AutoCua.{run_pkg}.agent.computer_use.service"
+                    else "AutoCua.computer.service"
                 ).AgentService
+
+                # Browser: Google Chrome is never downloaded (utils/chrome.py),
+                # so a run without it stops here, saying so, before any agent starts.
+                if run_pkg == 'browser':
+                    from AutoCua.utils.chrome import MISSING as CHROME_MISSING, ensure_chrome
+                    if ensure_chrome() is None:
+                        raise RuntimeError(CHROME_MISSING)
+
+                # Android: the phone the chat box's pick connected, the way its
+                # toggle said. Its helper is normally still up (this answers at
+                # once); a phone gone since stops the run in seconds with why,
+                # not after the scanner's minute-long wait for a phone.
+                if run_pkg == 'android':
+                    from AutoCua.android_connector.session import APP_WAIT, android_session
+                    phone = android_session.activate(android_session.phone, wait=APP_WAIT,
+                                                     link=android_session.link)
+                    if not phone.get("ok"):
+                        raise RuntimeError(f"📱 Android connection failed: {phone.get('error')}")
+
+                # The page's pushes, and the caller's own beside them (hooks).
+                page_text = only_if_current(send_text_to_frontend)
+
+                def text_push(text):
+                    page_text(text)
+                    if hooks.get("text"):
+                        hooks["text"](text)
+
+                def cli_push_all(event_type, *args):
+                    cli_push(event_type, *args)
+                    if hooks.get("cli"):
+                        hooks["cli"](event_type, *args)
+
+                # Computer use → Daisy chain (os "daisy", sent the way Mobile use
+                # sends its device): the phone sub-agents are reachable. This PC,
+                # and every Telegram task, lists them offline. Computer use only
+                # (run_pkg is the host's package): the other agents have no flag.
+                # AutoCua SB rides the same way (control: 'sandbox' or 'full').
+                daisy = ({"daisy_chain": device_os == "daisy", "control": "sandbox" if sb_run else "full"}
+                         if run_pkg == PLATFORM_PKG else {})
 
                 agent = AgentService(
                     provider=provider,
                     model=model,
                     frontend_callback=only_if_current(send_image_to_frontend),
-                    text_callback=only_if_current(send_text_to_frontend),
+                    text_callback=text_push,
                     web_callback=only_if_current(send_web_status_to_frontend),
                     shell_callback=only_if_current(send_shell_status_to_frontend),
-                    cli_callback=cli_push,
+                    cli_callback=cli_push_all,
                     tool_callback=only_if_current(send_flow_to_frontend),
                     token_callback=only_if_current(send_token_to_frontend),
                     api_key=api_key,
                     stop_event=stop_event,
                     prior_history=prior_history,   # None for a fresh chat
                     speed=speed,                   # ⚡ fast / ✨ quality (all platforms)
+                    **daisy,
                 )
                 # The page shows the phone in the iOS agent's box: no phone window
                 if run_pkg == 'mac':
                     agent.phone_window = False
 
-                # Web use: Chrome came up maximised during the construction
+                # Browser: Chrome came up maximised during the construction
                 # above and took the screen with it. Hand the front back to the
                 # app — see raise_app_window for why that is safe here.
-                if run_pkg == 'web':
+                if run_pkg == 'browser':
                     raise_app_window()
 
                 monitor_thread = threading.Thread(target=monitor_milestones)
@@ -2305,11 +2609,19 @@ def start_agent():
                 # Runs for BOTH completion and stop, and BEFORE the window guard,
                 # so memory is saved even if the window closed or a newer run
                 # superseded this one. agent may be None if construction failed.
+                # A run that made no steps of its own (its start failed: no
+                # agent, or none kept) saves the chat's earlier steps back, so
+                # a reopened chat keeps its memory, not just the ending note.
+                steps = getattr(agent, "assistant_messages", None)
+                results = getattr(agent, "tool_responses", None)
+                if not steps and isinstance(prior_history, dict):
+                    steps = prior_history.get("assistant_messages")
+                    results = prior_history.get("tool_responses")
                 try:
                     conversation.save_run(
                         chat_session_id,
-                        getattr(agent, "assistant_messages", None),
-                        getattr(agent, "tool_responses", None),
+                        steps,
+                        results,
                         run_outcome.get("status", "success"),
                         run_outcome.get("message", "") or "",
                         task,
@@ -2356,6 +2668,14 @@ def start_agent():
                     except Exception:
                         debug_exception("show run reply")
 
+                # The caller's own ending (the Telegram bot's reply to the
+                # phone), whatever happened to the run.
+                if hooks.get("done"):
+                    try:
+                        hooks["done"](run_outcome, chat_session_id)
+                    except Exception:
+                        debug_exception("run done hook")
+
                 # Last, so the video ends on the run's final UI (the done
                 # reply); the tail gives it time to paint.
                 # Already stopped if Stop or New chat retired this run.
@@ -2366,6 +2686,18 @@ def start_agent():
         thread = threading.Thread(target=run_agent)
         thread.daemon = True
         thread.start()
+        _run_thread = thread
+
+        if via and webview_window:
+            # The page did not send this task: it shows it as a sent message,
+            # with where it came from over it, and the run as started.
+            info = json.dumps({"task": task, "mode": agent_mode, "os": device_os or None, "speed": speed,
+                               "session_id": chat_session_id, "run_id": current_session_id, "via": via},
+                              ensure_ascii=False)
+            try:
+                webview_window.evaluate_js(f"window.remoteRunStarted && window.remoteRunStarted('{_js_escape(info)}')")
+            except Exception:
+                debug_exception("remote run started push")
 
         # Return the chat session id so a brand-new chat's id reaches the frontend,
         # and the run's id: its video finds its turn in the chat by it.
@@ -2373,12 +2705,32 @@ def start_agent():
 
     except Exception as e:
         debug_exception("start_agent API")
-        return jsonify({'error': str(e)}), 500
+        return jsonify({'error': error_text(e)}), 500
+
+
+def start_run_from_telegram(task, provider, model, session_id=None, text_callback=None, cli_callback=None,
+                            on_done=None):
+    """A task from the Telegram bot (remote_connection/telegram/service.py),
+    run and shown exactly as a message sent from the chat box, with "sent
+    via: Telegram" over it. session_id: the chat to go on with, None for a new
+    one. text_callback and cli_callback feed the bot's desktop banner;
+    on_done(outcome, chat session id) is its reply to the phone. Returns
+    (status code, the response's fields): 'started' with session_id and
+    run_id, or 'error' (409 while the app runs another task)."""
+    with app.app_context():
+        # Always This PC (os "thispc"): the phone sub-agents are off.
+        resp = _start_agent_run(
+            {"provider": provider, "model": model, "task": task, "session_id": session_id or "new",
+             "mode": "computer", "os": "thispc", "speed": "quality"},
+            via="telegram",
+            hooks={"text": text_callback, "cli": cli_callback, "done": on_done})
+    body, code = resp if isinstance(resp, tuple) else (resp, 200)
+    return code, body.get_json()
 
 
 def _make_token_sender(token_tracker):
     """Build the per-run memory-bar push around one MemoryTracker — the closure
-    moved verbatim from /api/start-agent so Shell use drives the EXACT same
+    moved verbatim from /api/start-agent so Coder drives the EXACT same
     updateMemoryBar pipe with its own tracker."""
     def send_token_to_frontend(usage):
         # Cosmetic gauge ONLY — updates the visual memory bar each LLM call.
@@ -2405,28 +2757,28 @@ def _make_token_sender(token_tracker):
     return send_token_to_frontend
 
 
-# ── Shell-use conversation channel ───────────────────────────────────────────
-# The coder runs as a SUBPROCESS (argv-only), so a shell chat's conversation
+# ── Coder conversation channel ───────────────────────────────────────────────
+# The coder runs as a SUBPROCESS (argv-only), so a coder chat's conversation
 # crosses the process boundary through ONE JSON file: the seed is written here
 # before the spawn, the coder rewrites the file atomically after every step,
-# and run_shell reads it back for conversation.save_run. It lives OUTSIDE any
+# and run_coder reads it back for conversation.save_run. It lives OUTSIDE any
 # scratchpad/ folder — those are wiped on app start AND on every main-agent
 # construction, and this must survive both for the life of the run.
-def _shell_history_dir() -> Path:
+def _coder_history_dir() -> Path:
     return app_data_dir() / "cli_shell_history"
 
 
-def _new_shell_history_file() -> Path:
-    d = _shell_history_dir()
+def _new_coder_history_file() -> Path:
+    d = _coder_history_dir()
     d.mkdir(parents=True, exist_ok=True)
     # uuid suffix: a double-send landing in the same millisecond must never
     # share (and cross-clobber) one channel file.
     return d / f"history_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}.json"
 
 
-def _write_shell_seed(path: Path, task: str, prior_history, manual_block: str = "") -> dict:
+def _write_coder_seed(path: Path, task: str, prior_history, manual_block: str = "") -> dict:
     """Write the coder's seed (the chat's saved history, or empty lists for a
-    fresh chat). Returns the seed dict — run_shell's fallback if the file can't
+    fresh chat). Returns the seed dict — run_coder's fallback if the file can't
     be read back (e.g. the run died before its first snapshot)."""
     seed = {
         "task": (prior_history or {}).get("task") or task,
@@ -2442,11 +2794,11 @@ def _write_shell_seed(path: Path, task: str, prior_history, manual_block: str = 
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(seed, fh, ensure_ascii=False)
     except Exception:
-        debug_exception("write shell history seed")
+        debug_exception("write coder history seed")
     return seed
 
 
-def _read_shell_history(path: Path):
+def _read_coder_history(path: Path):
     """The coder's latest snapshot, or None. The coder rewrites via tmp +
     os.replace, so a torn read can't happen — None means no snapshot landed."""
     try:
@@ -2457,10 +2809,10 @@ def _read_shell_history(path: Path):
         return None
 
 
-# PID of the coder subprocess driving the LIVE Shell-use run. /api/stop-agent
+# PID of the coder subprocess driving the LIVE Coder run. /api/stop-agent
 # kills this tree the instant Stop is pressed - it has to happen while the coder
 # is still alive, because a process tree is resolved THROUGH the parent.
-_active_shell_pids = []
+_active_coder_pids = []
 
 
 def _live_cli_pids(controller) -> list:
@@ -2519,24 +2871,82 @@ def _kill_process_trees(pids) -> None:
 
 
 def _start_idle_bridge() -> None:
-    """The AutoCua extension's line while no run is on (web/browser/bridge.rs
+    """The AutoCua extension's line while no run is on (browser/connector/bridge.rs
     idle_bridge_start). Its Test button saves a scan under debug/ through
     whichever bridge is on the line; between runs that is this one, so the
     button works whenever the app is open, not only with test.command. The
     bridge steps aside by itself while a run is on. On a thread of its own:
     a checkout's first import builds the Rust crate."""
     try:
-        from AutoCua.web.agent import idle_bridge_start
+        from AutoCua.browser.agent import idle_bridge_start
         idle_bridge_start()
     except Exception:
         debug_exception("idle bridge start")
 
 
+# In AutoCua_data once the person said no to adb at a start: not asked again
+# there (the setup scripts and `adb fetch` ask any time).
+_ADB_NOT_NOW = "adb-not-now"
+
+
+def _prepare_native() -> None:
+    """What the terminal sees before any window: a checkout's build of the
+    Rust agents, browser, Android, coder, computer use and iOS in one
+    extension (the first start, a
+    minute or two, cargo's lines as it goes), then adb for an Android phone,
+    offered once (_offer_adb). Run by
+    the process the person started, before the desktop shell or the window,
+    so nothing builds or asks behind a window and the terminal shows it all,
+    in order. Built, not imported: an import keeps agent_native.pyd loaded
+    for the app's whole life, and on Windows a loaded .pyd cannot be
+    replaced, so another process's rebuild (computer use's android_agent
+    child, a terminal run) would fail to install. The emulator and its
+    images are still fetched on first use, after their yes. A pip wheel
+    ships the extension built, a packaged app too. Printed when a build fails,
+    since debug_exception is silent in a checkout."""
+    if IS_COMPILED:
+        return
+    if (_REPO_ROOT / "main.py").is_file():
+        from AutoCua.utils import rust
+        try:
+            rust.ensure_built()
+        except Exception as e:
+            print(f"[rust] AGENTS NOT BUILT — {e}", flush=True)
+    _offer_adb()
+    # Google Chrome is never downloaded: say once, here, when it is missing
+    # (the page shows its popup too, /api/chrome)
+    from AutoCua.utils.chrome import ensure_chrome
+    ensure_chrome()
+
+
+def _offer_adb() -> None:
+    """adb, for an Android phone: one on PATH or fetched before is used as it
+    is; otherwise its download is offered here, where the question can be
+    answered (the app window cannot ask it). A no is remembered
+    (_ADB_NOT_NOW), so a start never nags; with no terminal to ask on,
+    nothing is asked or remembered."""
+    try:
+        from AutoCua.android_connector.adb import FETCH, OWN_ADB, ensure_adb
+        from AutoCua.utils.consent import can_ask
+        if shutil.which("adb") or OWN_ADB.is_file() or not can_ask():
+            return
+        marker = data_root() / _ADB_NOT_NOW
+        if marker.is_file():
+            return
+        print("📱 An Android phone needs adb. Asked here, once, before the window opens:", flush=True)
+        if not ensure_adb():
+            marker.write_text(f"adb declined at a start on {time.strftime('%Y-%m-%d %H:%M')}; "
+                              f"fetch it any time with:  {FETCH}\n", encoding="utf-8")
+            print(f"📱 Android phones wait for adb: run  {FETCH}  whenever you want it.", flush=True)
+    except Exception:
+        debug_exception("adb offer")
+
+
 def _stop_idle_bridge() -> None:
     """The line goes with the window: its config.json entry comes off, so the
     extension stops dialling. Looked up rather than imported: never build the
-    crate on the way out, and nothing to stop if web use was never loaded."""
-    agent = sys.modules.get("AutoCua.web.agent")
+    crate on the way out, and nothing to stop if the browser agent was never loaded."""
+    agent = sys.modules.get("AutoCua.browser.agent")
     if agent is None:
         return
     try:
@@ -2546,24 +2956,24 @@ def _stop_idle_bridge() -> None:
 
 
 @atexit.register
-def _kill_shell_trees_on_exit() -> None:
+def _kill_coder_trees_on_exit() -> None:
     """Quitting the app mid-run must not leave the coder running.
 
     The coder is spawned into its OWN session so Stop can killpg it without
     taking us down - which also means it no longer dies incidentally with us
     (a terminal-launched app used to SIGHUP its whole group on quit). Nothing
-    else covers this: run_shell_task's finally only fires if the run unwinds,
+    else covers this: run_coder_task's finally only fires if the run unwinds,
     and app.py's closing hook is Windows-only and just shuts banners.
 
     Covers a clean quit and Ctrl+C; a SIGKILL of the app skips atexit entirely,
     same as any other cleanup.
     """
     try:
-        pids = list(_active_shell_pids)
+        pids = list(_active_coder_pids)
         if pids:
             debug_log(f"app exiting - killing {len(pids)} live coder tree(s)")
             _kill_process_trees(pids)
-            _active_shell_pids.clear()
+            _active_coder_pids.clear()
     except Exception:
         pass
     # Quitting the app must also release the iPhone: nothing else covers the
@@ -2573,26 +2983,26 @@ def _kill_shell_trees_on_exit() -> None:
     _release_iphone()
 
 
-def _shell_outcome(result) -> dict:
-    """Map run_shell_task's agent_wait result onto the {status, message} shape
-    run_agent persists — so shell exchanges read identically across modes."""
+def _coder_outcome(result) -> dict:
+    """Map run_coder_task's agent_wait result onto the {status, message} shape
+    run_agent persists — so coder exchanges read identically across modes."""
     if not isinstance(result, dict) or result.get("status") == "stopped":
         return {"status": "incomplete", "message": "Stopped by user"}
     if result.get("status") == "error":
         # route_action's catch-all: surface the real reason, don't swallow it
-        return {"status": "error", "message": str(result.get("message", "") or "Shell run failed")}
+        return {"status": "error", "message": str(result.get("message", "") or "Coder run failed")}
     completed = result.get("completed") or []
     if not completed:
-        return {"status": "incomplete", "message": "Shell run ended without a result"}
+        return {"status": "incomplete", "message": "Coder run ended without a result"}
     last = completed[-1]
     status = "success" if last.get("status") == "complete" else "incomplete"
     return {"status": status, "message": last.get("summary", "") or ""}
 
 
-def run_shell_task(task, provider, model, api_key, run_pkg,
+def run_coder_task(task, provider, model, api_key, run_pkg,
                    cli_callback=None, stop_event=None,
                    history_file=None, request_no=None):
-    """Shell use — a DIRECT line from the composer to the coder (CLI) agent.
+    """Coder — a DIRECT line from the composer to the coder (CLI) agent.
 
     Runs ONE task on the coder and BLOCKS until it finishes; call from a
     background thread. No main agent, no chat session, no conversation memory,
@@ -2602,11 +3012,11 @@ def run_shell_task(task, provider, model, api_key, run_pkg,
     stream.
 
     That reuse is the point. Rather than re-implement the subprocess spawn, the
-    stdout reader threads, the `__MINION_UI_EVENT__` bridge and the cli_*
-    lifecycle, this drives the platform ControllerView's existing `sub_agent`
-    (dispatch) + `agent_wait` (block) actions — the two the main agent itself
-    uses. macOS and Windows go through the same two calls; only run_pkg differs,
-    and the coder subprocess command is already branched inside ControllerView.
+    stdout reader threads and the cli_* lifecycle, this drives the platform
+    ControllerView's existing `sub_agent` (dispatch) + `agent_wait` (block)
+    actions, the two the main agent itself uses. Every OS goes through the same
+    two calls; only run_pkg differs, and ControllerView starts the coder
+    (python -m AutoCua.coder).
 
     Args:
         task: the user's typed request, handed to the coder verbatim.
@@ -2624,18 +3034,13 @@ def run_shell_task(task, provider, model, api_key, run_pkg,
         f"AutoCua.{run_pkg}.controller.view"
     ).ControllerView
 
-    # cli_mode=True with NO session_id: keeps this run off the MAIN agent's
-    # scratchpad/todo files (it writes to the shared cli_milestone/ folder
-    # instead) without minting a per-run sandbox folder on the Desktop.
-    # cli_report_usage: the coder emits per-LLM-call token usage markers, so
-    # the memory bar tracks a Shell-use run the way it tracks Computer use.
-    # cli_history_file / cli_request_no: the chat's conversation channel — the
-    # coder seeds from the file, snapshots back into it, and tags its task
-    # <user_request=N>.
+    # cli_report_usage, cli_history_file and cli_request_no reach the coder
+    # as --report-usage, --history and --request-no: its token usage for the
+    # memory bar, and the chat's conversation channel (the coder seeds from
+    # the file, snapshots back into it, and tags its task <user_request=N>).
     controller = ControllerView(
         provider=provider,
         model=model,
-        cli_mode=True,
         cli_callback=cli_callback,
         api_key=api_key,
         stop_event=stop_event,
@@ -2644,7 +3049,7 @@ def run_shell_task(task, provider, model, api_key, run_pkg,
         cli_request_no=request_no,
     )
 
-    logging.getLogger(__name__).info(f"Shell use — dispatching coder agent for: {task[:120]}")
+    logging.getLogger(__name__).info(f"Coder: dispatching the coder agent for: {task[:120]}")
     coder_pids = []   # bound before the try: the finally below always reads it
     try:
         # 1. Dispatch: spawns the coder subprocess, emits task_start and starts
@@ -2661,12 +3066,12 @@ def run_shell_task(task, provider, model, api_key, run_pkg,
         # coder is still alive. agent_wait terminates the coder itself the moment
         # it sees the stop event, and once the parent is dead its children can no
         # longer be resolved from its pid - they would survive as orphans.
-        _active_shell_pids[:] = coder_pids
+        _active_coder_pids[:] = coder_pids
         # 2. Await: emits await_start (stage slides up), blocks until the coder
         #    writes its result file, then emits task_end + await_end.
         return controller.route_action([{"type": "agent_wait", "agent_type": "coder_agent",
                                          "agent_id": (started or {}).get("id", 0),
-                                         "value": "Shell use"}])
+                                         "value": "Coder"}])
     finally:
         # Tree FIRST, while the coder is still alive: stop_cli_agent() terminates
         # only the coder process, and the minions it spawned are its own
@@ -2676,33 +3081,33 @@ def run_shell_task(task, provider, model, api_key, run_pkg,
         try:
             _kill_process_trees(coder_pids)
         except Exception:
-            debug_exception("shell run tree kill")
-        _active_shell_pids.clear()
+            debug_exception("coder run tree kill")
+        _active_coder_pids.clear()
         # Safety net for an early exception — a no-op on the normal path, where
         # agent_wait already drained the task list.
         try:
             controller.stop_cli_agent()
         except Exception:
-            debug_exception("shell run cleanup")
+            debug_exception("coder run cleanup")
 
 
-@app.route('/api/start-shell', methods=['POST'])
-def start_shell():
-    """Agent mode → Shell use: send the task STRAIGHT to the coder agent.
+@app.route('/api/start-coder', methods=['POST'])
+def start_coder():
+    """Agent mode → Coder: send the task STRAIGHT to the coder agent.
 
     Slim next to /api/start-agent — no main agent, no todo/milestone watchers
     (the CLI stage, its terminal beside the CoderUse bot, is the whole UI) —
-    but a shell run IS a chat: the session is resolved/minted via the conversation service, the
+    but a coder run IS a chat: the session is resolved/minted via the conversation service, the
     coder is seeded with the chat's saved history (--history file channel) and
     tags its task <user_request=N>, its token usage drives the memory bar, and
-    every ending is persisted with save_run. The chat locks to Shell use the
+    every ending is persisted with save_run. The chat locks to Coder the
     same way Computer/Mobile chats lock to theirs.
 
     Shares active_agent_stop_event / active_agent_session_id with the normal
     run so the stop orb (/api/stop-agent) and New chat work unchanged.
     """
     from flask import request
-    global active_agent_stop_event, active_agent_session_id, _latest_run_id
+    global active_agent_stop_event, active_agent_session_id, _latest_run_id, _run_thread
 
     try:
         data = request.get_json() or {}
@@ -2717,10 +3122,10 @@ def start_shell():
         api_key = get_provider_api_key(provider)
 
         # ── Resolve the CHAT session (same service as /api/start-agent). A
-        # freshly minted chat is stamped agent_mode='shell' at mint time, so the
+        # freshly minted chat is stamped agent_mode='coder' at mint time, so the
         # per-chat lock is right even if this run never reaches save_run.
         chat_session_id, prior_history = conversation.start_or_resume(
-            req_session_id, task, agent_mode='shell')
+            req_session_id, task, agent_mode='coder')
         _sess = conversation.get_session(chat_session_id) or {}
 
         # ── Per-chat mode lock backstop (mirror of start_agent's) ───────────
@@ -2729,15 +3134,15 @@ def start_shell():
         if not locked_mode and (locked_pkg or prior_history is not None
                                 or (_sess.get("exchanges") or [])):
             # Legacy chats (saved before agent_mode existed) are computer/mobile
-            # by construction — shell chats didn't exist yet. The exchanges
+            # by construction — coder chats didn't exist yet. The exchanges
             # signal also catches a legacy chat whose conversation.json was
             # truncated by a crash (prior_history None, pkg untagged): its
-            # transcript still proves it ran, so it must not convert to shell.
+            # transcript still proves it ran, so it must not convert to coder.
             locked_mode = agent_mode_for(locked_pkg)
-        if locked_mode and locked_mode != 'shell':
+        if locked_mode and locked_mode != 'coder':
             label = _MODE_LABEL.get(locked_mode, 'Computer use')
             return jsonify({'error': f'This chat is locked to {label} — open a new chat to switch mode'}), 400
-        # Cross-OS: a shell chat's memory never seeds the other platform's coder.
+        # Cross-OS: a coder chat's memory never seeds the other platform's coder.
         if locked_pkg and locked_pkg != PLATFORM_PKG:
             return jsonify({'error': 'This chat was created on a different OS — open a new chat'}), 400
 
@@ -2747,6 +3152,7 @@ def start_shell():
 
         # ── Memory bar: same tracker + push pipe as Computer use, seeded from
         # the chat's last saved context size so a resumed chat restores its bar.
+        from AutoCua.memory_compression.memory_tracker import MemoryTracker
         token_tracker = MemoryTracker(initial_context=_sess.get("context_tokens", 0))
         send_token_to_frontend = _make_token_sender(token_tracker)
 
@@ -2755,10 +3161,10 @@ def start_shell():
         # (Stop retires the run, then stop_cli_agent immediately emits task_end)
         # freezes the terminal mid-run forever. They are keyed by task_id, so a
         # stale one is a no-op for whatever run is on screen now. (sub_end, a
-        # sub-agent box's close, is one too; Shell use starts none.)
-        _CLI_TEARDOWN_EVENTS = ("task_end", "await_end", "minion_end", "sub_end")
+        # sub-agent box's close, is one too; Coder starts none.)
+        _CLI_TEARDOWN_EVENTS = ("task_end", "await_end", "subagent_end", "sub_end")
 
-        def shell_cli_callback(event_type, *args):
+        def coder_cli_callback(event_type, *args):
             # Everything else follows the main agent's rule: once the run is
             # retired (Stop / New chat clears the id) its output does not reach
             # the screen. The coder keeps streaming until it actually dies, so
@@ -2774,13 +3180,13 @@ def start_shell():
             send_cli_event_to_frontend(event_type, *args)
 
         # ── Conversation file channel to/from the coder subprocess ──────────
-        history_file = _new_shell_history_file()
+        history_file = _new_coder_history_file()
         # Hand-typed terminal commands since the last run ride the seed as a
         # <manual_mode> block — the coder replays it as conversation, so the
         # agent resumes knowing what the user tried by hand.
         manual_records = _drain_manual_records(chat_session_id, request_no == 1)
         manual_block = _render_manual_block(manual_records)
-        seed = _write_shell_seed(history_file, task, prior_history, manual_block)
+        seed = _write_coder_seed(history_file, task, prior_history, manual_block)
 
         active_agent_stop_event = threading.Event()
         active_agent_session_id = str(time.time())   # per-RUN guard
@@ -2788,24 +3194,24 @@ def start_shell():
         current_session_id = active_agent_session_id
         stop_event = active_agent_stop_event
 
-        def run_shell():
+        def run_coder():
             outcome = {"status": "incomplete", "message": ""}
             try:
-                result = run_shell_task(
+                result = run_coder_task(
                     task=task,
                     provider=provider,
                     model=model,
                     api_key=api_key,
                     run_pkg=PLATFORM_PKG,
-                    cli_callback=shell_cli_callback,
+                    cli_callback=coder_cli_callback,
                     stop_event=stop_event,
                     history_file=history_file,
                     request_no=request_no,
                 )
-                outcome = _shell_outcome(result)
-            except Exception as shell_exc:
-                debug_exception("run_shell")
-                outcome = {"status": "error", "message": str(shell_exc)}
+                outcome = _coder_outcome(result)
+            except Exception as coder_exc:
+                debug_exception("run_coder")
+                outcome = {"status": "error", "message": str(coder_exc)}
             finally:
                 stop_event.set()
 
@@ -2813,7 +3219,7 @@ def start_shell():
                 # window guard, same as run_agent, so memory survives a mid-run
                 # New chat / closed window. The coder snapshots per step, so a
                 # hard-killed run still reads back to its last finished step.
-                hist = _read_shell_history(history_file) or seed
+                hist = _read_coder_history(history_file) or seed
 
                 # <manual_mode> delivery ack: the coder stamps every snapshot
                 # with manual_delivered once its seed carried the block — so a
@@ -2837,11 +3243,11 @@ def start_shell():
                         context_tokens=token_tracker.current,
                         context_cap=token_tracker.cap,
                         run_pkg=PLATFORM_PKG,
-                        agent_mode="shell",             # keeps the chat locked to Shell use
+                        agent_mode="coder",             # keeps the chat locked to Coder
                         request_no=request_no,          # zero-step runs still record their request
                     )
                 except Exception:
-                    debug_exception("persist shell chat on finish")
+                    debug_exception("persist coder chat on finish")
                 try:
                     history_file.unlink(missing_ok=True)
                 except Exception:
@@ -2865,15 +3271,16 @@ def start_shell():
                             # frontend drops the note instead of writing this run's
                             # outcome onto that chat's terminal.
                             webview_window.evaluate_js(
-                                f"window.cliShellNote && window.cliShellNote('{_js_escape(reason)}', '{_js_escape(chat_session_id)}')"
+                                f"window.cliCoderNote && window.cliCoderNote('{_js_escape(reason)}', '{_js_escape(chat_session_id)}')"
                             )
                             webview_window.evaluate_js(
                                 f"window.agentError('{_js_escape(reason)}')"
                             )
                     except Exception:
-                        debug_exception("signaling shell run completion")
+                        debug_exception("signaling coder run completion")
 
-        thread = threading.Thread(target=run_shell)
+        thread = threading.Thread(target=run_coder)
+        _run_thread = thread
         thread.daemon = True
         thread.start()
 
@@ -2881,8 +3288,8 @@ def start_shell():
         return jsonify({'status': 'started', 'session_id': chat_session_id})
 
     except Exception as e:
-        debug_exception("start_shell API")
-        return jsonify({'error': str(e)}), 500
+        debug_exception("start_coder API")
+        return jsonify({'error': error_text(e)}), 500
 
 
 # One Sandbox for the hand-typed terminal, kept for the life of the app so its
@@ -2900,7 +3307,7 @@ def _get_manual_shell():
 
 # ── Manual-mode record: what the user typed, shown to the coder ──────────────
 # Every hand-typed command is captured as {cmd, cwd, status, exit_code, output}
-# and buffered here until the chat's NEXT shell run drains it into the coder's
+# and buffered here until the chat's NEXT coder run drains it into the coder's
 # seed as a <manual_mode> block — so the agent resumes knowing what the user
 # tried by hand and what it produced. Records are tagged with the chat's
 # session id (None = typed before any chat existed) so one chat's commands
@@ -2999,7 +3406,7 @@ def _render_manual_block(records) -> str:
 
 
 class _ManualTerminal:
-    """The live process behind Shell use's hand-typed `>` prompt.
+    """The live process behind Coder's hand-typed `>` prompt.
 
     Deliberately NOT Sandbox.run(): that blocks until the command exits and hands
     back one blob, which is fine for an agent tool call but useless at a prompt —
@@ -3088,22 +3495,25 @@ class _ManualTerminal:
             return False, "a command is already running — press Ctrl+C to stop it"
 
         if IS_WINDOWS:
-            argv = ["powershell", "-NoProfile", "-Command", command]
+            shell, flags = "powershell", ["-NoProfile", "-Command"]
             # own group so CTRL_BREAK_EVENT reaches it and not us
             kwargs = {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
         else:
             # The platform's own shell: zsh on macOS, bash on Linux.
-            argv = ["/bin/zsh" if IS_MAC else "/bin/bash", "-c", command]
+            shell, flags = ("/bin/zsh" if IS_MAC else "/bin/bash"), ["-c"]
             kwargs = {"start_new_session": True}   # setsid -> killpg targets only the child
 
         try:
+            # The program run is the shell; the typed line is its argument, as a
+            # terminal passes it. The list is written here so code scanning can
+            # see that (py/command-line-injection reads only an inline list).
             proc = subprocess.Popen(
-                argv, cwd=cwd,
+                [shell, *flags, command], cwd=cwd,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 bufsize=0, **kwargs
             )
         except Exception as e:
-            return False, str(e)
+            return False, error_text(e)
 
         # one record per command: everything the user saw, plus how it ended —
         # harvested into <manual_mode> for the next agent run. The reader and
@@ -3211,12 +3621,12 @@ def shell_cwd():
         return jsonify({'cwd': cwd, 'short': _short_cwd(cwd)})
     except Exception as e:
         debug_exception('shell_cwd API')
-        return jsonify({'error': str(e)}), 500
+        return jsonify({'error': error_text(e)}), 500
 
 
 @app.route('/api/shell-exec', methods=['POST'])
 def shell_exec():
-    """Shell use → a command the USER typed at the `>` prompt. No agent, no LLM.
+    """Coder → a command the USER typed at the `>` prompt. No agent, no LLM.
 
     Runs through the same Sandbox the coder's shell tool uses, so it's zsh on
     macOS / bash on Linux / PowerShell on Windows, the cwd persists between commands, and the
@@ -3275,7 +3685,7 @@ def shell_exec():
 
     except Exception as e:
         debug_exception('shell_exec API')
-        return jsonify({'error': str(e)}), 500
+        return jsonify({'error': error_text(e)}), 500
 
 
 @app.route('/api/shell-kill', methods=['POST'])
@@ -3288,7 +3698,7 @@ def shell_kill():
         return jsonify({'status': 'killed' if killed else 'idle'})
     except Exception as e:
         debug_exception('shell_kill API')
-        return jsonify({'error': str(e)}), 500
+        return jsonify({'error': error_text(e)}), 500
 
 
 @app.route('/api/stop-agent', methods=['POST'])
@@ -3308,15 +3718,15 @@ def stop_agent():
         active_agent_stop_event.set()
         _stop_run_recording(active_agent_session_id, tail=1.0)
         active_agent_session_id = None
-        # Kill the Shell-use coder's whole process tree RIGHT NOW. Waiting for
+        # Kill the Coder run's whole process tree RIGHT NOW. Waiting for
         # the run to unwind is too late: agent_wait terminates the coder itself
         # within a second of seeing the stop event, and once that parent is dead
         # the minions it spawned can no longer be resolved from its pid - they
         # would keep running and keep burning API calls. Killing here, while the
         # coder is still alive, takes the minions down with it.
         try:
-            _kill_process_trees(list(_active_shell_pids))
-            _active_shell_pids.clear()
+            _kill_process_trees(list(_active_coder_pids))
+            _active_coder_pids.clear()
         except Exception:
             debug_exception("stop_agent tree kill")
         return jsonify({'status': 'stopped'})
@@ -3343,6 +3753,8 @@ def new_chat():
     # idempotent (no session -> no-op) and phone-first (~1s), but that second
     # belongs to a background thread, not this endpoint's response.
     threading.Thread(target=_release_iphone, daemon=True).start()
+    # The Android phone's helper the same way.
+    threading.Thread(target=_release_android, daemon=True).start()
     return jsonify({'status': 'ok'})
 
 
@@ -3355,13 +3767,22 @@ def _release_iphone():
         debug_exception("release iphone")
 
 
+def _release_android():
+    """Stop the Android phone's helper — safe to call whether or not it runs."""
+    try:
+        from AutoCua.android_connector.session import android_session
+        android_session.deactivate()
+    except Exception:
+        debug_exception("release android")
+
+
 @app.route('/api/open-github', methods=['POST'])
 def open_github():
     """Open the project's GitHub repo in the SYSTEM browser (a plain link would
     navigate the pywebview window itself). Fixed URL — no arbitrary-URL opener."""
     try:
         import webbrowser
-        webbrowser.open("https://github.com/AutoCua/AutoCua")
+        webbrowser.open("https://github.com/ComputerUseAgent/AutoCua")
         return jsonify({'status': 'ok'})
     except Exception:
         debug_exception("open_github")
@@ -3711,11 +4132,17 @@ def delete_chat(chat_id):
         return jsonify({'error': 'Failed to delete'}), 500
 
 
-def _read_main_system_prompt():
-    """Best-effort read of the active platform's computer_use system prompt, so a
-    downloaded conversation log shows the same SYSTEM PROMPT block as a main.py run."""
+def _read_main_system_prompt(agent_mode=None):
+    """Best-effort read of the system prompt of the agent that owns a chat, so
+    a downloaded conversation log shows the same SYSTEM PROMPT block as a
+    main.py run: the coder's for a Coder chat, else the computer-use
+    agent's for this system (AutoCua/computer/<platform>). Only for chats
+    saved without their exact log."""
     try:
-        p = get_platform_path() / "agent" / "computer_use" / "system_prompt.md"
+        if agent_mode == "coder":
+            p = Path(__file__).resolve().parent.parent / "coder" / "main" / "system_prompt.md"
+        else:
+            p = Path(__file__).resolve().parent.parent / "computer" / PLATFORM_PKG / "system_prompt.md"
         with open(p, "r", encoding="utf-8") as f:
             return f.read()
     except Exception:
@@ -3727,7 +4154,8 @@ def download_chat(chat_id):
     """Debug: write a session's saved memory as a human-readable conversation log
     (.txt) to the user's Downloads folder and return the saved path."""
     try:
-        path = conversation.export_to_downloads(chat_id, system_prompt=_read_main_system_prompt())
+        mode = (conversation.get_session(chat_id) or {}).get("agent_mode")
+        path = conversation.export_to_downloads(chat_id, system_prompt=_read_main_system_prompt(mode))
         if not path:
             return jsonify({'error': 'Nothing saved for this chat yet'}), 404
         return jsonify({'status': 'saved', 'path': path})
@@ -3813,20 +4241,26 @@ if "--banner-mode" in sys.argv:
 # stdio above.
 # -----------------------------------------------------------------------------
 if "--banner-mode" not in sys.argv:
+    # The streams themselves are reconfigured, never wrapped again: a second
+    # wrapper over the same buffer dies with the first one. Nothing but
+    # sys.__stdout__ held the old wrapper, so when any module later rebinds
+    # sys.stdout, the wrapper is collected and its finaliser closes the buffer
+    # both share, and from then on every print in the app raises "I/O
+    # operation on closed file" (a run from Telegram did, 2026-10-30).
     if sys.stdout is None:
         sys.stdout = open(os.devnull, 'w', encoding='utf-8')
-    elif hasattr(sys.stdout, 'buffer'):
+    else:
         try:
-            sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
-        except:
+            sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+        except (AttributeError, ValueError):
             pass
 
     if sys.stderr is None:
         sys.stderr = open(os.devnull, 'w', encoding='utf-8')
-    elif hasattr(sys.stderr, 'buffer'):
+    else:
         try:
-            sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace')
-        except:
+            sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+        except (AttributeError, ValueError):
             pass
 
 # -----------------------------------------------------------------------------
@@ -4144,6 +4578,48 @@ def _stay_in_webview():
     os.environ["AUTOCUA_UI"] = "webview"
 
 
+# The shell's stdin pipe, read only by _serve_desktop_shell's thread, which
+# waits for the shell to close it (_keep_shell_pipe).
+_shell_pipe = None
+
+
+def _keep_shell_pipe():
+    """Keep the shell's stdin pipe for _serve_desktop_shell's thread alone and
+    make this process's stdin the null device. Run first in --desktop mode,
+    before this process starts anything. Every process started from here
+    inherits this process's stdin, and on Windows a Python process whose
+    stdin is a pipe that another process is blocked reading never gets past
+    its start: the coder from Coder mode sat at 0 s of CPU and never
+    answered. If the copy fails, the thread reads stdin itself, as before."""
+    global _shell_pipe
+    if sys.stdin is None:
+        return
+    try:
+        fd = sys.stdin.fileno()
+        pipe = os.fdopen(os.dup(fd), "rb", buffering=0)
+        null = os.open(os.devnull, os.O_RDONLY)
+        os.dup2(null, fd)
+    except (OSError, ValueError):
+        debug_exception("keep shell pipe")
+        _shell_pipe = sys.stdin.buffer
+        return
+    os.close(null)
+    _shell_pipe = pipe
+    if os.name == "nt":
+        # Children get Windows' own stdin handle, which dup2 moves only in a
+        # console Python: under pythonw.exe it would still be the pipe, or the
+        # pipe handle dup2 just closed.
+        try:
+            import ctypes
+            import msvcrt
+            from ctypes import wintypes
+            kernel32 = ctypes.WinDLL("kernel32")
+            kernel32.SetStdHandle.argtypes = (wintypes.DWORD, wintypes.HANDLE)
+            kernel32.SetStdHandle(-10 & 0xFFFFFFFF, msvcrt.get_osfhandle(fd))  # STD_INPUT_HANDLE
+        except Exception:
+            debug_exception("stdin handle")
+
+
 def _serve_desktop_shell(win, start_path):
     """--desktop's main loop, in place of webview.start(). Tells the shell
     (AutoCua/desktop/main.js) where the app is, then lives until the shell
@@ -4156,14 +4632,14 @@ def _serve_desktop_shell(win, start_path):
     accessory app: no Dock icon, never the active app."""
     def until_stdin_closes():
         try:
-            while sys.stdin.buffer.read(1):
+            while _shell_pipe.read(1):
                 pass
         except Exception:
             debug_exception("desktop shell stdin")
         win.events.closing.fire()
         os._exit(0)
 
-    if sys.stdin is not None:
+    if _shell_pipe is not None:
         threading.Thread(target=until_stdin_closes, daemon=True).start()
     # The shell came up: the launcher (_launch_desktop_shell) no longer falls
     # back to the pywebview window when it exits.
@@ -4173,7 +4649,9 @@ def _serve_desktop_shell(win, start_path):
             Path(started).write_text("1", encoding="utf-8")
         except OSError:
             debug_exception("desktop shell started marker")
-    print(f"AUTOCUA_DESKTOP_READY {_start_url(start_path)}", flush=True)
+    # The app's URL without the token: the shell made the token itself
+    # (AUTOCUA_API_TOKEN) and adds it to this URL, so stdout never carries it.
+    print(f"AUTOCUA_DESKTOP_READY http://127.0.0.1:{_app_port}{start_path}", flush=True)
 
     if IS_MAC:
         from AppKit import NSApplication
@@ -4212,8 +4690,8 @@ def _opt_out_of_app_nap():
 # main()
 # =============================================================================
 def main():
-    # --banner-mode / --cli-mode / --minion-mode are handled first — these
-    # re-exec'd children must not boot a second webview / Flask / Telegram bot.
+    # --banner-mode is handled first: this re-exec'd child must not boot a
+    # second webview / Flask / Telegram bot.
     if "--banner-mode" in sys.argv and IS_WINDOWS:
         # In dev the banner spawns via `python -m …banner`, but the Nuitka binary
         # has no `-m`, so StatusBanner.show() re-execs AutoCua.exe with this flag.
@@ -4225,12 +4703,21 @@ def main():
             debug_exception("Banner mode")
         return
 
+
+    # Before the desktop shell or the window: the Rust agents' builds and adb,
+    # in the terminal, where they print and can ask (_prepare_native).
+    if not IS_SECONDARY_PROCESS and not IS_DESKTOP_SHELL:
+        _prepare_native()
+
     # The Chromium desktop shell when it is installed: it starts this module
     # again as its backend (--desktop), which runs everything below. Before
     # the Telegram bot, so there is never a second one polling from here.
     if not IS_SECONDARY_PROCESS and not IS_DESKTOP_SHELL and _launch_desktop_shell():
         return
     if IS_DESKTOP_SHELL:
+        # Before anything is started: the shell's stdin pipe goes to the
+        # thread that waits for it to close, the rest get the null device.
+        _keep_shell_pipe()
         # Work from where the app was launched (_launch_desktop_shell): the
         # agent clears and writes its run folders (conversation/, debug/, ...)
         # relative to it, and after a pip install the folder the shell starts
@@ -4241,8 +4728,7 @@ def main():
 
     # Wire the Telegram remote-control bot. Windows mounts a Flask blueprint plus a
     # polling bot; macOS and Linux register the blueprint and start the polling
-    # bot. Only the real GUI process runs it — the cli/minion children
-    # dispatch + return below.
+    # bot. Only the real GUI process runs it, not the banner child.
     if not IS_SECONDARY_PROCESS:
         if IS_WINDOWS:
             try:
@@ -4274,30 +4760,6 @@ def main():
                 _tg_tb.print_exc(file=sys.stderr)
                 debug_exception("telegram_bot_init")
 
-    if "--cli-mode" in sys.argv:
-        sys.argv.remove("--cli-mode")
-        try:
-            cli_main = importlib.import_module(
-                f"AutoCua.{PLATFORM_PKG}.agent.coder.__main__"
-            ).main
-            cli_main()
-        except Exception:
-            debug_exception("CLI mode")
-        return
-
-    if "--minion-mode" in sys.argv:
-        # Required from the compiled binary, where the controller re-execs AutoCua
-        # with --minion-mode instead of `python -m ...minions`.
-        sys.argv.remove("--minion-mode")
-        try:
-            minion_main = importlib.import_module(
-                f"AutoCua.{PLATFORM_PKG}.agent.minions.__main__"
-            ).main
-            minion_main()
-        except Exception:
-            debug_exception("Minion mode")
-        return
-
     # macOS: never nap, in the pywebview window's process and in the Chromium
     # shell's backend alike (the shell's own process opts out in main.js).
     _opt_out_of_app_nap()
@@ -4308,7 +4770,8 @@ def main():
     # Clear orphaned macOS TCC "ghost" entries from a previous build (once per
     # build identity; no-op on Windows / dev).
     repair_stale_tcc_entries()
-    # The extension's line while no run is on, for its Test button.
+    # The extension's line while no run is on, for its Test button (the browser
+    # agent it imports was built before any window, _prepare_native).
     threading.Thread(target=_start_idle_bridge, daemon=True).start()
     # macOS permissions are now driven one-by-one by the setup wizard (served at
     # /setup and gated via the initial window URL below), which also auto-repairs
@@ -4395,14 +4858,16 @@ def main():
     # A browser agent still at work when the app closes: it acts on websites
     # and calls the model, so it must not go on with nobody left to report to.
     # The same for an ios_agent run on the phone (macOS), which also closes the
-    # phone window and lets the phone go.
+    # phone window and lets the phone go, and for an android_agent run.
     # On the closing event because not every quit runs atexit (Cmd+Q on macOS).
     # Looked up at closing time: a module is only loaded once it has been used.
     # Returns None, so the close is never cancelled.
     try:
         def _stop_browser_agents():
-            for name in ("browser_agent", "ios_agent"):
-                launcher = sys.modules.get(f"AutoCua.{PLATFORM_PKG}.controller.tool.{name}")
+            for module in ("AutoCua.universal_tool.browser_agent.service",
+                           f"AutoCua.{PLATFORM_PKG}.controller.tool.ios_agent",
+                           "AutoCua.universal_tool.android_agent.service"):
+                launcher = sys.modules.get(module)
                 if launcher is not None:
                     launcher.stop_all()
 
@@ -4419,13 +4884,18 @@ def main():
     # The app's own iPhone session too (the iOS pick in the chat box; the hook
     # above only lets computer-use phone links go). Quitting leaves through
     # os._exit (the desktop shell, right after this event) or C exit() (Cmd+Q),
-    # which both skip atexit, so _kill_shell_trees_on_exit never released it
+    # which both skip atexit, so _kill_coder_trees_on_exit never released it
     # there: the WDA runner and its cable forward ran on with no app left.
     # A no-op when no session is live.
     try:
         win.events.closing += _release_iphone
     except Exception:
         debug_exception("iphone_close_hook")
+    # The Android phone's helper too (its atexit is skipped the same way).
+    try:
+        win.events.closing += _release_android
+    except Exception:
+        debug_exception("android_close_hook")
 
     # Recolor the native titlebar once the native window/handle exists (`shown`).
     if IS_MAC:

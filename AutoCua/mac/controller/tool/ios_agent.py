@@ -1,18 +1,20 @@
 """The iOS agent as a sub-agent of the main agent, on the person's REAL iPhone
-or iPad, plugged into this Mac by cable. Never a simulator.
+or iPad, plugged into this Mac by cable, or on the Wi-Fi when the desktop
+app's Wireless / Wired toggle says Wireless. Never a simulator.
 
 Two halves:
 
 PhoneLink: the request's phone connection. The moment the main agent starts
-a request, it looks for a paired phone plugged in by USB and connects it in
-the background, with the same session a "mobile use, ios" hardware run uses
-(ios_connector/session.py). Meanwhile <sub_agents> shows
-`checking connection: ios_agent`. Once the phone answers, ios_agent joins the
-`online:` line, and that is all: no window yet. No phone plugged in, or no
-answer within CHECK_SEC, and ios_agent is simply not listed. The end of the
-request lets the phone go.
+a request, it looks for a paired phone plugged in by USB (or, with the app's
+toggle on Wireless, one on the Wi-Fi, through Xcode: the connector's WIRELESS;
+a terminal run keeps the cable) and connects it in the background, with the
+same session a "mobile use, ios" hardware run uses
+(ios_connector/session.py). Meanwhile ios_agent's slot in <sub_agents>
+reads `connecting`. Once the phone answers, it reads `empty`, and that is all:
+no window yet. No phone plugged in, or no answer by the end of the connect,
+and it reads `offline`. The end of the request lets the phone go.
 
-The phone window (ios_connector/sim_view) opens only when a task is first
+The phone window (utils/sim_view) opens only when a task is first
 delegated to the phone: "iPhone connected" shimmering on the gradient, then
 the live screen. It stays for the rest of the request.
 
@@ -31,6 +33,7 @@ macOS only: pairing a phone needs Xcode.
 import atexit
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -41,7 +44,7 @@ import uuid
 from pathlib import Path
 
 from AutoCua import data_root, IS_COMPILED
-from .browser_agent import _PROVIDER_ENV_KEY
+from AutoCua.universal_tool.browser_agent.service import _PROVIDER_ENV_KEY
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _IOS_SCRATCHPAD = _REPO_ROOT / "AutoCua" / "ios" / "scratchpad"
@@ -51,8 +54,8 @@ _CHILD = Path(__file__).resolve().parent / "ios_agent_child.py"
 # on Automation Mode: give it 30, then the phone counts as offline.
 CHECK_SEC = 30
 # A connect still starting after CHECK_SEC is not thrown away: it carries on
-# quietly (ios_agent is not listed) and joins the online line the moment the
-# phone answers, until this many seconds in. A busy Mac starves the helper
+# quietly (ios_agent's slot reads connecting) and its slot reads empty the
+# moment the phone answers, until this many seconds in. A busy Mac starves the helper
 # processes (a Chrome relaunch by browser_agent took a 1 s step to 25 s), and
 # killing a runner that is seconds from answering made the phone fail for the
 # whole request.
@@ -63,6 +66,10 @@ WATCH_SEC = 5
 SHIMMER_SEC = 4.0
 # The child has its own 100-step cap; this bounds wall-clock.
 TIMEOUT_SEC = int(os.environ.get("AutoCua_IOS_AGENT_TIMEOUT", "900"))
+# A child begins its run (the first line of events.jsonl) in 2 to 3 s. One
+# that has not after START_SEC is started again, once: a start that hung stayed
+# hung for minutes, with nothing in its log.
+START_SEC = 20
 # A `done` value shorter than this is almost certainly an activity log, so it
 # is topped up with what the agent recorded along the way.
 _SHORT_REPORT_CHARS = 200
@@ -101,6 +108,12 @@ def stop_all() -> None:
             link.release()
         except Exception:
             pass
+    # A released link keeps its session warm for the next request: not now.
+    try:
+        from AutoCua.ios_connector.session import wda_session
+        wda_session.end_warm()
+    except Exception:
+        pass
 
 
 atexit.register(stop_all)
@@ -145,7 +158,7 @@ def _close_window(win) -> None:
     if win is None:
         return
     try:
-        from AutoCua.ios_connector.sim_view import close_view
+        from AutoCua.utils.sim_view import close_view
         close_view(win)
     except Exception:
         pass
@@ -187,6 +200,7 @@ class PhoneLink:
         self._lock = threading.Lock()
         self._state = "offline"
         self.udid = None
+        self._link = None        # "wireless": none on the cable, the app's session over Wi-Fi
         self.name = "iPhone"
         self.reason = "no iPhone or iPad is plugged into this Mac"
         self._deadline = 0.0
@@ -197,34 +211,62 @@ class PhoneLink:
         self._window = None      # the phone window (a sim_view process)
         self._window_started = False   # opened on the first delegation, once per request
         self.window = True       # False: no phone window (the app shows the phone in its page)
+        # The main agent's provider, model, api_key and speed: an ios_agent
+        # child is started with them when the phone comes online (_standby)
+        self._standby_for = None
+        self._standby = None
 
     @classmethod
-    def start(cls) -> "PhoneLink":
-        """Look for the phone in the background. Returns at once."""
+    def start(cls, standby: dict = None) -> "PhoneLink":
+        """Look for the phone in the background. Returns at once. standby:
+        {"provider", "model", "api_key", "speed"}, as start() will get them,
+        to have the child ready when the phone answers."""
         link = cls()
+        link._standby_for = standby
         if IS_COMPILED:
             link.reason = "ios_agent is unavailable in the packaged app"
             return link
+        # No WebDriverAgent in AutoCua_data: iOS automation is paused for this
+        # request. One small terminal line says so, with the command that puts
+        # it in place (never downloaded); the slot reads offline with the reason.
+        from AutoCua.utils.wda import MISSING, wda_message, wda_ready
+        if not wda_ready():
+            link.reason = MISSING
+            print(f"📱 {wda_message()}", flush=True)
+            return link
         try:
+            from AutoCua.ios_connector import session as connector
             from AutoCua.ios_connector.session import paired_devices, plugged_in_udids
             paired = paired_devices()            # newest first
             plugged = plugged_in_udids()         # None: usbmuxd did not answer, so just try
         except Exception:
             return link
-        if plugged is not None:
-            paired = [d for d in paired if d.get("udid") in plugged]
-        if not paired:
-            _log("offline at start: no paired phone is plugged in "
-                 f"(paired: {[d.get('name') for d in paired_devices()]}, plugged in: {sorted(plugged or [])})")
-            return link                          # nothing paired is plugged in: offline at once
-        link.udid = paired[0]["udid"]
-        link.name = paired[0].get("name") or "iPhone"
+        if connector.WIRELESS:
+            # The app's toggle says Wireless: the Wi-Fi only. Xcode starts
+            # WebDriverAgent there and activate() picks the phone (the
+            # unlocked one first); the cable is left alone.
+            if not paired:
+                link.reason = "no iPhone or iPad is paired with this Mac"
+                _log("offline at start: no iPhone is paired")
+                return link
+            link._link = "wireless"
+            link.reason = "no paired iPhone or iPad answered over the Wi-Fi"   # till the connect says more
+        else:
+            # Wired, the default (and every terminal run): the cable only.
+            if plugged is not None:
+                paired = [d for d in paired if d.get("udid") in plugged]
+            if not paired:
+                _log("offline at start: no paired phone is plugged in "
+                     f"(paired: {[d.get('name') for d in paired_devices()]}, plugged in: {sorted(plugged or [])})")
+                return link                      # nothing paired is plugged in: offline at once
+            link.udid = paired[0]["udid"]
+            link.name = paired[0].get("name") or "iPhone"
         link._state = "checking"
         link._deadline = time.monotonic() + CHECK_SEC
         link._give_up = time.monotonic() + LATE_SEC
         link._t0 = time.monotonic()
         _links.append(link)
-        _log(f"checking {link.name} ({link.udid}), up to {CHECK_SEC}s; this process runs at "
+        _log(f"checking {link.name} ({link.udid or 'on Wi-Fi'}), up to {CHECK_SEC}s; this process runs at "
              f"{_priority()} priority")
         threading.Thread(target=link._connect, daemon=True).start()
         return link
@@ -244,6 +286,13 @@ class PhoneLink:
                 return "offline"
         return state
 
+    def connecting(self) -> bool:
+        """The connect is still going, also past the check's deadline where
+        state() reads offline, until the phone answers or LATE_SEC gives up:
+        ios_agent's slot in <sub_agents> says connecting, not offline."""
+        with self._lock:
+            return self._state == "checking" and not self._released
+
     def release(self) -> None:
         """The request is over: close the window and let the phone go. Never
         waits on a connect that is still mounting: that thread sees the link
@@ -260,6 +309,7 @@ class PhoneLink:
         if self.udid:
             _log(f"released after {self._elapsed()}")
         _close_window(win)
+        self._drop_standby()
         if owns:
             self._deactivate()
         self._forget()
@@ -286,7 +336,7 @@ class PhoneLink:
             if lock is not None and lock.locked():
                 _log("waiting: the phone session is busy with another caller (its lock is held)")
             try:
-                res = wda_session.activate(self.udid, owner=self)
+                res = wda_session.activate(self.udid, owner=self, link=self._link)
             finally:
                 with self._lock:
                     self._busy = False
@@ -295,6 +345,12 @@ class PhoneLink:
             if not res.get("ok"):
                 self._fail(_reason(res) or "the phone could not be connected")
                 return
+            if not self.udid:
+                # Over Wi-Fi activate() picked the phone: its name for the label
+                from AutoCua.ios_connector.session import paired_devices
+                self.udid = res.get("udid")
+                self.name = next((d.get("name") for d in paired_devices() if d.get("udid") == self.udid),
+                                 None) or self.name
             last = None
             past_check = False
             while True:
@@ -311,8 +367,8 @@ class PhoneLink:
                     return
                 if late and not past_check:
                     past_check = True
-                    _log(f"past the {CHECK_SEC}s check, still connecting: ios_agent is not "
-                         f"listed until the phone answers (up to {LATE_SEC}s)")
+                    _log(f"past the {CHECK_SEC}s check, still connecting: ios_agent reads "
+                         f"connecting until the phone answers (up to {LATE_SEC}s)")
                 st = wda_session.status()
                 if st.get("state") != last:
                     last = st.get("state")
@@ -338,7 +394,9 @@ class PhoneLink:
                 return
             _log(f"online after {self._elapsed()}: {self.name}"
                  + (" (sharing the app's Mobile use session)" if res.get("shared") else "")
+                 + (" (kept warm from the last request)" if res.get("warm") else "")
                  + (f" (after the {CHECK_SEC}s check)" if past_check else ""))
+            self._start_standby()
             self._watch()
         except Exception as e:
             self._fail(f"the phone check failed: {e}")
@@ -359,7 +417,7 @@ class PhoneLink:
 
     def _open_window(self):
         """"iPhone connected" shimmering on the gradient, then the live screen."""
-        from AutoCua.ios_connector import sim_view
+        from AutoCua.utils import sim_view
         from AutoCua.ios_connector.session import wda_session
         win = sim_view.open_view(text=f"{self._model or 'Phone'} connected", title=self.name,
                                  device="ipad" if self._model.lower() == "ipad" else "iphone")
@@ -388,8 +446,8 @@ class PhoneLink:
         sim_view.show_phones(win, [{"name": self.name, "port": port}])
 
     def _watch(self):
-        """Keep the online line true: a pulled cable (or New chat in the app)
-        ends the session, and ios_agent drops off the line."""
+        """Keep the phone's state true: a pulled cable (or New chat in the app)
+        ends the session, and ios_agent goes offline."""
         from AutoCua.ios_connector.session import wda_session, plugged_in_udids
         while True:
             time.sleep(WATCH_SEC)
@@ -422,7 +480,10 @@ class PhoneLink:
             # "connecting": WDA did not answer in time. It answers /status on
             # the same queue as the agent's own requests, and a dense screen
             # can keep it busy for a while, so a slow answer means nothing on
-            # its own. Off the cable is what counts.
+            # its own. Off the cable is what counts (over Wi-Fi status() says
+            # when Xcode's run ended).
+            if self._link == "wireless":
+                continue
             plugged = plugged_in_udids()
             if plugged is not None and self.udid not in plugged:
                 # A re-plug (QuickTime's screen mirror picking the phone) takes
@@ -454,12 +515,57 @@ class PhoneLink:
             if tail:
                 _log("session log tail:\n    " + "\n    ".join(tail.splitlines()[-12:]))
         _close_window(win)
+        self._drop_standby()
         if owns:
             self._deactivate()
         self._forget()
 
+    # -- the standby child --
+    def _start_standby(self):
+        """Start the request's ios_agent child now, built and waiting for
+        its task (ios_agent_child.py --standby): when the main agent sends one,
+        nothing loads first (a busy Mac took minutes to). Built with the main
+        agent's provider and model, which start() then gets."""
+        args = self._standby_for
+        if not args or not self.udid:
+            return
+        key = (args.get("provider"), args.get("model"), args.get("api_key"), args.get("speed"))
+        try:
+            child = _spawn(self.udid, *key)
+        except Exception as e:
+            _log(f"no ios_agent started ahead: {e}")
+            return
+        child["key"] = key
+        pid = child["proc"].pid
+        with self._lock:
+            if not self._released and self._state == "online":
+                self._standby, child = child, None
+        if child is not None:
+            _end_standby(child)          # the request ended meanwhile
+        else:
+            _log(f"ios_agent started ahead, waiting for its task (pid {pid})")
+
+    def take_standby(self, provider, model, api_key, speed):
+        """The standby child when it was built the way start() asks and still
+        runs: it is that run's now. None otherwise, and start() starts one."""
+        with self._lock:
+            child, self._standby = self._standby, None
+        if child is None:
+            return None
+        if child["key"] == (provider, model, api_key, speed) and child["proc"].poll() is None:
+            return child
+        _end_standby(child)
+        return None
+
+    def _drop_standby(self):
+        with self._lock:
+            child, self._standby = self._standby, None
+        if child is not None:
+            _end_standby(child)
+
     def _deactivate(self):
-        """Let the phone go, unless a later request took the session over."""
+        """Let the phone go (session.py keeps a live session warm for the next
+        request), unless a later request took the session over."""
         try:
             from AutoCua.ios_connector.session import wda_session
             wda_session.deactivate(owner=self)
@@ -508,20 +614,57 @@ def start(task: str, provider: str, model: str, api_key: str = None, speed: str 
         raise IOSAgentError("an ios_agent is still at work and only one runs at a time: "
                             "hold for it with agent_wait, then start the next")
 
+    text = _TASK_TEMPLATE.format(task=task)
+    # The child the link started when the phone came online, built and
+    # waiting: it gets the task as one line and begins at once.
+    child = phone.take_standby(provider, model, api_key, speed)
+    if child is not None:
+        try:
+            child["proc"].stdin.write((json.dumps({"task": text}) + "\n").encode("utf-8"))
+            child["proc"].stdin.close()
+        except (OSError, ValueError):
+            _end_standby(child)
+            child = None
+    if child is None:
+        try:
+            child = _spawn(phone.udid, provider, model, api_key, speed, task=text)
+        except Exception as e:
+            raise IOSAgentError(f"ios_agent could not be started: {e}")
+
+    run_dir = child["run_dir"]
+    run = {
+        "session_id": child["session_id"],
+        "subprocess": child["proc"],
+        "result_file": run_dir / "result.json",
+        "log_file": run_dir / "agent.log",
+        "started": time.time(),
+        "deadline": time.monotonic() + TIMEOUT_SEC,
+        "stopped": False,
+    }
+    _runs.append(run)
+    threading.Thread(target=_mind_start, args=(run, child["cmd"] + ["--task", text], child["env"], run_dir),
+                     daemon=True).start()
+    # The phone has work now: show it (the first time in this request)
+    phone.show_window()
+    return run
+
+
+def _spawn(udid: str, provider: str, model: str, api_key: str = None, speed: str = None,
+           task: str = None) -> dict:
+    """One child in a new run folder: on `task`, or, with no task, a standby
+    that gets ready and reads its task from stdin. Returns {"session_id",
+    "run_dir", "proc", "cmd", "env"}; cmd + ["--task", text] starts it again."""
     from AutoCua.ios_connector.session import WDA_PORT
 
     sid = f"ios_{int(time.time())}_{uuid.uuid4().hex[:6]}"
     run_dir = data_root() / "ios_agent" / sid
     run_dir.mkdir(parents=True, exist_ok=True)
-    result_file = run_dir / "result.json"
-    log_file = run_dir / "agent.log"
 
     cmd = [
         sys.executable, str(_CHILD),
-        "--task", _TASK_TEMPLATE.format(task=task),
         "--provider", provider,
         "--model", model,
-        "--result", str(result_file),
+        "--result", str(run_dir / "result.json"),
     ]
     if speed:
         cmd += ["--speed", str(speed)]
@@ -533,34 +676,68 @@ def start(task: str, provider: str, model: str, api_key: str = None, speed: str 
     # iOS package reads it at import, so it is set before the child starts),
     # and pymobiledevice3 pointed at this phone for the app list.
     env["AutoCua_WDA_PORT"] = str(WDA_PORT)
-    env["PYMOBILEDEVICE3_UDID"] = phone.udid
+    env["PYMOBILEDEVICE3_UDID"] = udid
     env.pop("AutoCua_IOS_SESSION", None)   # parallel-simulator scoping, never for the phone
     if api_key and provider in _PROVIDER_ENV_KEY:
         env[_PROVIDER_ENV_KEY[provider]] = api_key
 
-    try:
-        # stdout/stderr go to a file: the iOS agent prints a lot, and a PIPE
-        # nobody drains would deadlock it.
-        with open(log_file, "ab") as log:
-            proc = subprocess.Popen(cmd, cwd=str(run_dir), env=env,
-                                    stdin=subprocess.DEVNULL, stdout=log,
-                                    stderr=subprocess.STDOUT)
-    except Exception as e:
-        raise IOSAgentError(f"ios_agent could not be started: {e}")
+    # stdout/stderr go to a file: the iOS agent prints a lot, and a PIPE
+    # nobody drains would deadlock it.
+    with open(run_dir / "agent.log", "ab") as log:
+        proc = subprocess.Popen(cmd + (["--task", task] if task is not None else ["--standby"]),
+                                cwd=str(run_dir), env=env,
+                                stdin=subprocess.DEVNULL if task is not None else subprocess.PIPE,
+                                stdout=log, stderr=subprocess.STDOUT)
+    return {"session_id": sid, "run_dir": run_dir, "proc": proc, "cmd": cmd, "env": env}
 
-    run = {
-        "session_id": sid,
-        "subprocess": proc,
-        "result_file": result_file,
-        "log_file": log_file,
-        "started": time.time(),
-        "deadline": time.monotonic() + TIMEOUT_SEC,
-        "stopped": False,
-    }
-    _runs.append(run)
-    # The phone has work now: show it (the first time in this request)
-    phone.show_window()
-    return run
+
+def _end_standby(child: dict) -> None:
+    """A standby that got no task: it goes, and its run folder with it."""
+    try:
+        child["proc"].kill()
+        child["proc"].wait(timeout=5)
+    except Exception:
+        pass
+    shutil.rmtree(child["run_dir"], ignore_errors=True)
+
+
+def _mind_start(run: dict, cmd: list, env: dict, run_dir: Path) -> None:
+    """Start the child again, once, when it has not begun its run within
+    START_SEC. Its log so far is kept as agent_stuck.log: the child writes
+    there where it was waiting (ios_agent_child.py)."""
+    events = run_dir / "events.jsonl"
+    deadline = time.monotonic() + START_SEC
+    while time.monotonic() < deadline:
+        if run["stopped"] or run["subprocess"].poll() is not None or events.exists():
+            return
+        time.sleep(0.5)
+    old = run["subprocess"]
+    if run["stopped"] or old.poll() is not None or events.exists():
+        return
+    _log(f"{run['session_id']} did not begin within {START_SEC}s: starting it again")
+    run["restarting"] = True        # outcome() waits meanwhile
+    try:
+        try:
+            old.kill()
+            old.wait(timeout=5)
+        except Exception:
+            pass
+        try:
+            run["log_file"].rename(run_dir / "agent_stuck.log")
+        except OSError:
+            pass
+        try:
+            with open(run["log_file"], "ab") as log:
+                run["subprocess"] = subprocess.Popen(cmd, cwd=str(run_dir), env=env,
+                                                     stdin=subprocess.DEVNULL, stdout=log,
+                                                     stderr=subprocess.STDOUT)
+        except Exception as e:
+            _log(f"{run['session_id']} could not be started again: {e}")
+            return
+        if run["stopped"]:          # stopped meanwhile, while stop() saw the old one
+            stop(run)
+    finally:
+        run["restarting"] = False
 
 
 def stop(run: dict) -> None:
@@ -592,7 +769,7 @@ def outcome(run: dict, phone_online: bool = True):
     answers. phone_online=False (the link lost the phone) ends a run at once.
     """
     proc = run["subprocess"]
-    if proc.poll() is None:
+    if proc.poll() is None or run.get("restarting") or run["subprocess"] is not proc:
         if not phone_online and not run["stopped"]:
             # Notes first: the run is over for good once it is stopped
             notes = _milestone_notes(run) or "nothing was recorded before the phone went away"

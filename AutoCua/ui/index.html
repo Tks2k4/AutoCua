@@ -2,6 +2,14 @@
 <html>
 <head>
     <meta charset="utf-8">
+    <!-- The host OS, for what the page offers: iOS needs a Mac (Xcode), so
+         its rows hide elsewhere (agent_mode.css, device_connect.css). From
+         navigator.platform, which the app's own webview reports for the
+         machine it runs on; set here, before anything paints. -->
+    <script>
+        document.documentElement.dataset.host = /Mac/.test(navigator.platform) ? 'mac'
+            : /Win/.test(navigator.platform) ? 'windows' : 'linux';
+    </script>
     <link rel="stylesheet" href="css/style.css">
     <!-- Text shimmer (the thinking orb pill's): agent strip, "Preparing video" -->
     <link rel="stylesheet" href="thinking_orb/shimmer.css">
@@ -26,7 +34,7 @@
     <!-- Big center — the main container, always on: the frame around the
          zones (Skills mounts into it) -->
     <link rel="stylesheet" href="container/big_center_container/big_center_container.css">
-    <!-- The .agent-note* rows (Shell use's notes under the terminal) and the
+    <!-- The .agent-note* rows (Coder's notes under the terminal) and the
          .md Markdown styles every rendered reply uses -->
     <link rel="stylesheet" href="notes_stage/notes_stage.css">
     <!-- Chat input (bottom text box) component -->
@@ -55,7 +63,6 @@
     <div id="root"></div>
     <script src="index.js"></script>
 
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
     <!-- Left bar: wires the bar (left_bar.tsx), reveals it on splashDone -->
     <script src="left_bar/left_bar.js"></script>
     <!-- Settings button: wires the cog (settings.tsx), emits 'open-settings' -->
@@ -76,7 +83,7 @@
     <script src="container/agent/run_reply.js"></script>
     <!-- The run's bot: comes in big in the bottom container, then stands at its left -->
     <script src="container/agent/chain_bot.js"></script>
-    <!-- The small bots (the run's, by the done message, Shell use's answers) blink like the bot pages -->
+    <!-- The small bots (the run's, by the done message, Coder's answers) blink like the bot pages -->
     <script src="container/agent/bot_blink.js"></script>
     <!-- The chat's scroll: earlier turns, the edge fades, the glide to a new turn -->
     <script src="container/chat_scroll/chat_scroll.js"></script>
@@ -86,12 +93,22 @@
     <script src="thinking_orb/thinking_orb.js"></script>
     <!-- Chat input (bottom text box): wires it (chat_input.tsx), fires 'chatinput:ready' -->
     <script src="chat_input/chat_input.js"></script>
+    <!-- The Wireless / Wired toggle: how the phone pick connects (window.phoneLink) -->
+    <script src="chat_input/link_toggle.js"></script>
+    <!-- The AutoCua SB / Full control picker in the strip: where the agent works (window.agentControl) -->
+    <script src="chat_input/sb_toggle.js"></script>
     <!-- The mode's bot: comes in big when a mode is picked, stays on the chat box in a fresh chat -->
     <script src="chat_input/mode_bot.js"></script>
     <!-- Agent mode: wires the picker (agent_mode.tsx) on 'chatinput:ready' -->
     <script src="agent_mode/agent_mode.js"></script>
     <!-- Skills: wires the icon (skills.tsx) and the stage (skills_stage.tsx) -->
     <script src="skills/skills.js"></script>
+    <!-- The Android pick's phone helper (window.androidSession). Before ios_session.js:
+         its menu listener must run first (see the file's header) -->
+    <script src="agent_mode/android_session.js"></script>
+    <!-- Computer use → Daisy chain pairs its phones on the pick (window.daisySession).
+         After android_session.js and before ios_session.js (see the file's header) -->
+    <script src="agent_mode/daisy_session.js"></script>
     <!-- Parked: the proven iOS connect logic (window.iosSession) — attached once the design is final -->
     <script src="agent_mode/ios_session.js"></script>
     <!-- Connect Device: wires the Settings iPhone/Android device-connect section -->

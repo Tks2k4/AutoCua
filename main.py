@@ -1,18 +1,18 @@
 # Every run_agent flag (desktop app, speed, headless Chrome, parallel tasks,
 # iOS simulators, ...) is documented in agent_capabilities.md.
+from dotenv import load_dotenv
+
 from AutoCua.agent_launcher import run_agent
 
+load_dotenv()
+
 run_agent(
-    mode="web use",
-    provider="anthropic",
-    model="claude-opus-5.5",
-    task="""
-Use scrape mode to gather what people think about the new iPhone 18 Pro from the past month only.
-
-Check 2 different subreddits, including posts, top comments, replies, and upvote counts. Also, gather a few relevant posts from X.com, including replies, likes, and repost counts.
-
-Provide a concise summary of common opinions, praise, and complaints, with source links.
-""",
+    mode="coder",
+    provider="aws",
+    model="grok-4.7",
+    task="add 2 number",
     save_conversation=True,
-    ui=True,
+    external_terminal=True,
+    ui=True
 )
+

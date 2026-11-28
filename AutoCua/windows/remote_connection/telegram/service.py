@@ -2,34 +2,36 @@
 
 Runs as a standalone process (not mounted into Flask). On the first message
 the bot asks you to pick a provider (limited to providers with a non-empty
-key in api_key.txt / .env), then a model (from the same MODEL_MAPPINGS the
-AutoCua frontend uses). Subsequent messages are dispatched as tasks to the
+key in the .env, and Ollama while it runs, which needs none), then a model
+(from the same MODEL_MAPPINGS the AutoCua frontend uses; Ollama's also lists
+the models pulled there). Subsequent messages are dispatched as tasks to the
 agent with that provider/model. Picked provider/model persist for the whole
 chat session until you `/reset`.
 
-Token lookup order (first non-empty wins):
-  1. TELEGRAM_BOT_TOKEN env var
-  2. .env at the project root
-  3. AutoCua/api_key/api_key.txt
+The token is TELEGRAM_BOT_TOKEN in the .env (AutoCua.env_file), and only
+there: env vars are not read.
 
 Setup:
   1. @BotFather → /newbot → copy token.
-  2. Paste it into .env OR api_key.txt as TELEGRAM_BOT_TOKEN=…
+  2. Paste it into the .env as TELEGRAM_BOT_TOKEN=…
   3. Make sure at least one provider key (e.g. OPENROUTER_API_KEY=…) is set.
   4. python -m AutoCua.windows.remote_connection.telegram.service
-  5. On phone: open Telegram, find your bot, send any message.
+  5. Send your bot the pairing code main() prints (the app shows it in
+     Settings > Remote Connection). Only that chat is obeyed.
 """
 import asyncio
 import datetime
 import importlib
 import json
 import logging
+import secrets
 import sys
 import threading
 import time
 from pathlib import Path
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.constants import ChatType
 from telegram.error import BadRequest
 from telegram.ext import (
     Application,
@@ -42,20 +44,15 @@ from telegram.request import HTTPXRequest
 
 logger = logging.getLogger(__name__)
 
-# The Telegram surface treats api_key.txt as its single source of truth — we
-# deliberately do NOT consult .env or env vars here. .env is app.py's general
-# env-loading concern; keeping the bot self-contained against api_key.txt
-# avoids two-files-of-record confusion.
-#
-# api_key.txt now lives in AutoCua_data/api_key/, OUTSIDE the install folder, so
-# uninstalling AutoCua no longer wipes the bot token along with every API key.
-# AutoCua/__init__.py owns that resolution for the whole app — the Settings
-# panel, the agent's llm_provider and this bot all call the same function, so
-# they cannot drift onto different files (the old __file__-walk here had to
-# special-case the compiled build for exactly that reason).
-from AutoCua import api_key_file
+# The Telegram surface reads ONE file, the .env (AutoCua.env_file), and never
+# env vars: the token and the providers it offers are what that file holds.
+# It is the file the Settings panel writes and the agent's llm_provider
+# reads; AutoCua/__init__.py resolves it for the whole app, so they cannot
+# drift onto different files.
+from AutoCua import env_file, api_key_lock, read_env, set_env
+from AutoCua.utils.tls import TLSError, verified_context
 
-_API_KEY_FILE = api_key_file()
+_ENV_FILE = env_file()
 
 # Agent writes per-step "milestone" lines here. We tail this file during a
 # task and forward each new line back to the user's Telegram chat so they
@@ -77,132 +74,195 @@ PROVIDER_KEY_MAP = {
     "perplexity": "PERPLEXITY_API_KEY",
     "together":   "TOGETHER_API_KEY",
     "cerebras":   "CEREBRAS_API_KEY",
+    "requesty":   "REQUESTY_API_KEY",
     "aws":        "AWS_API_KEY",
+    "hcompany":   "HCOMPANY_API_KEY",
 }
+
+# Providers that run without a key (a model on this machine), offered with
+# none saved. Kept out of PROVIDER_KEY_MAP, whose values are key names.
+KEYLESS_PROVIDERS = ("ollama",)
 
 
 # ── file helpers ─────────────────────────────────────────────────────────────
 
 def _read_all_keys(path: Path) -> dict:
-    """Parse a simple KEY=VALUE file (one per line) into a dict. Skips empty
-    values and lines starting with '#'."""
-    out = {}
-    if not path.exists():
-        return out
+    """The .env's names that have a value (AutoCua.read_env: quotes, export
+    and comments read as load_dotenv reads them)."""
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                k, _, v = line.partition("=")
-                k, v = k.strip(), v.strip()
-                if v:
-                    out[k] = v
+        return {k: v for k, v in read_env(path).items() if v}
     except Exception:
-        pass
-    return out
+        return {}
 
 
 def _resolve_token() -> str | None:
-    """Read TELEGRAM_BOT_TOKEN from api_key.txt only. .env and env vars are
-    intentionally ignored — see header comment."""
-    return _read_all_keys(_API_KEY_FILE).get("TELEGRAM_BOT_TOKEN")
+    """TELEGRAM_BOT_TOKEN from the .env only. Env vars are intentionally
+    ignored, see the header comment."""
+    return _read_all_keys(_ENV_FILE).get("TELEGRAM_BOT_TOKEN")
 
 
 def _get_available_providers() -> list:
-    """Providers with a non-empty key in api_key.txt only."""
-    keys = _read_all_keys(_API_KEY_FILE)
+    """Providers with a non-empty key in the .env, then the keyless ones that
+    answer right now (Ollama while it runs), so a person with neither still
+    gets the add-a-key guidance."""
+    keys = _read_all_keys(_ENV_FILE)
     return [
         {"id": pid, "key": keys[kname]}
         for pid, kname in PROVIDER_KEY_MAP.items()
         if keys.get(kname)
-    ]
+    ] + [{"id": pid, "key": None} for pid in KEYLESS_PROVIDERS if _keyless_answers(pid)]
 
 
-def _set_key_in_file(path: Path, key: str, value: str) -> None:
-    """Write/update KEY=value in a KV file, preserving every other line.
-
-    Unlike a naive read-all-and-write-back-with-_read_all_keys, this keeps
-    empty-value placeholder lines (e.g. GROQ_API_KEY=) intact — the AutoCua
-    UI relies on those for its provider list rendering.
-    """
-    lines = []
-    found = False
-    if path.exists():
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                for raw in f:
-                    stripped = raw.strip()
-                    if stripped.startswith(f"{key}="):
-                        lines.append(f"{key}={value}\n")
-                        found = True
-                    else:
-                        lines.append(raw if raw.endswith("\n") else raw + "\n")
-        except Exception:
-            logger.warning("failed to read %s while updating %s", path, key)
-            return
-    if not found:
-        lines.append(f"{key}={value}\n")
+def _keyless_answers(provider_id: str) -> bool:
+    """True when the keyless provider's server answers (its service's
+    reachable(): a quick local call)."""
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            f.writelines(lines)
+        return bool(importlib.import_module(
+            f"AutoCua.llm_provider.{provider_id}.service").reachable())
     except Exception:
-        logger.warning("failed to write %s", path)
+        return False
+
+
+# One key-file write at a time: pairing, Connect, Disconnect and a new code
+# each read the file, change it and write it back. The same lock as the
+# Settings key routes (ui/service.py), so neither drops the other's change.
+_key_lock = api_key_lock
+
+
+def _set_keys_in_file(path: Path, updates: dict) -> None:
+    """Set KEY=value for every item of `updates` in ONE rewrite of the .env,
+    keeping every other line as it is (AutoCua.set_env). The new file is
+    written next to the old one and renamed over it, so a reader, a crash or
+    a full disk meets the old file or the new one. A failure is logged; the
+    callers read the file back to see what was saved."""
+    with _key_lock:
+        try:
+            set_env(updates, path)
+        except Exception:
+            logger.warning("failed to write %s", path)
 
 
 def _resolve_owner_chat_id() -> int | None:
-    """Owner chat_id = the chat that claimed the bot (see _is_owner_chat).
-    Stored in api_key.txt as TELEGRAM_OWNER_CHAT_ID=…, so it survives restarts."""
-    val = _read_all_keys(_API_KEY_FILE).get("TELEGRAM_OWNER_CHAT_ID")
-    if not val:
-        return None
+    """Owner chat_id = the private chat that paired the bot with its code
+    (_pairing_step). Stored in the .env as TELEGRAM_OWNER_CHAT_ID=…, so it
+    survives restarts. Missing, unreadable or not a private chat (a group or
+    channel id is negative) means no owner, and with no owner nobody is obeyed."""
+    val = _read_all_keys(_ENV_FILE).get("TELEGRAM_OWNER_CHAT_ID")
     try:
-        return int(val)
-    except ValueError:
+        owner = int(val)
+    except (TypeError, ValueError):
         return None
-
-
-def _save_owner_chat_id(chat_id: int) -> None:
-    """Persist the owner chat_id so we can message them on the next boot."""
-    _set_key_in_file(_API_KEY_FILE, "TELEGRAM_OWNER_CHAT_ID", str(chat_id))
-
-
-# The claim is held here only if api_key.txt could not be written.
-_owner_chat_unsaved: int | None = None
+    return owner if owner > 0 else None
 
 
 def _is_owner_chat(chat_id: int) -> bool:
-    """Only the owner's chat is obeyed. The first chat to talk to the bot
-    claims it; every other chat is ignored after that. Disconnect in the app
-    clears the owner (and the token), so the bot can be claimed again."""
-    global _owner_chat_unsaved
+    """Only the owner's chat is obeyed. Nothing here claims the bot: only the
+    pairing code shown on the computer does (_pairing_step). Disconnect in the
+    app clears the owner and the token."""
     if not _resolve_token():
         return False  # disconnected: the bot keeps polling until restart, obeying nobody
-    owner = _resolve_owner_chat_id() or _owner_chat_unsaved
-    if owner is not None:
-        if chat_id != owner:
-            logger.info("ignored an update from a chat that is not the owner")
-        return chat_id == owner
-    _save_owner_chat_id(chat_id)
-    if _resolve_owner_chat_id() != chat_id:
-        _owner_chat_unsaved = chat_id
+    owner = _resolve_owner_chat_id()
+    if owner is None:
+        return False  # not paired, or the owner line is lost: obey nobody
+    if chat_id != owner:
+        logger.info("ignored an update from a chat that is not the owner")
+    return chat_id == owner
+
+
+# ── pairing ──────────────────────────────────────────────────────────────────
+# The bot obeys a chat only after that chat sends the one-time code that
+# Connect (setup.py) and Settings > Remote Connection show on the computer.
+# 12 characters from 30 (about 59 bits): guessing is hopeless even with no
+# time limit, so a wrong try does not burn the code (a stranger cannot use
+# it up). Pairing deletes it.
+_PAIR_ALPHABET = "23456789ABCDEFGHJKMNPQRSTVWXYZ"   # no 0 O 1 I L U: easy to read and type
+
+
+def _new_pair_code() -> str:
+    """XXXX-XXXX-XXXX: fits a t.me ?start= link (A-Z, 0-9 and '-', 64 at most)."""
+    raw = "".join(secrets.choice(_PAIR_ALPHABET) for _ in range(12))
+    return f"{raw[:4]}-{raw[4:8]}-{raw[8:]}"
+
+
+def _clean_code(s) -> str:
+    return "".join(c for c in (s or "").upper() if c.isascii() and c.isalnum())
+
+
+def _valid_pair_code(code) -> bool:
+    """12 characters from _PAIR_ALPHABET, as _new_pair_code makes them. Anything
+    else (a hand edit, a cut-off line) never pairs and is replaced."""
+    c = _clean_code(code)
+    return len(c) == 12 and all(ch in _PAIR_ALPHABET for ch in c)
+
+
+def _codes_match(text, code) -> bool:
+    """Constant time. Case, spaces and dashes do not count, so a typed code
+    works as well as the link. A malformed saved code never matches."""
+    return _valid_pair_code(code) and secrets.compare_digest(_clean_code(text), _clean_code(code))
+
+
+def _pair_code() -> str | None:
+    """The code that pairs the bot while it has no owner: the saved one, or a
+    new one saved now (a key file from before pairing existed, or an owner
+    line lost later). None when the bot is paired or no code could be saved."""
+    with _key_lock:
+        if not _resolve_token() or _resolve_owner_chat_id() is not None:
+            return None
+        code = _read_all_keys(_ENV_FILE).get("TELEGRAM_PAIR_CODE")
+        if not _valid_pair_code(code):
+            code = _new_pair_code()
+            _set_keys_in_file(_ENV_FILE, {"TELEGRAM_PAIR_CODE": code})
+            if _read_all_keys(_ENV_FILE).get("TELEGRAM_PAIR_CODE") != code:
+                return None
+        return code
+
+
+def _start_pairing(token: str) -> str | None:
+    """Connect: save the token, forget the old owner and make a new code, all
+    in one write. Returns the code to show, or None if it could not be saved."""
+    code = _new_pair_code()
+    with _key_lock:
+        _set_keys_in_file(_ENV_FILE, {"TELEGRAM_BOT_TOKEN": token,
+                                          "TELEGRAM_OWNER_CHAT_ID": "",
+                                          "TELEGRAM_PAIR_CODE": code})
+        keys = _read_all_keys(_ENV_FILE)
+    if keys.get("TELEGRAM_BOT_TOKEN") == token and keys.get("TELEGRAM_PAIR_CODE") == code:
+        return code
+    return None
+
+
+def _pair_if_code(chat_id: int, text) -> bool | None:
+    """chat_id becomes the owner if `text` is the saved code: the owner is
+    saved and the code deleted in one write. True paired, False not the code
+    (or no code), None the file could not be written."""
+    with _key_lock:
+        code = _read_all_keys(_ENV_FILE).get("TELEGRAM_PAIR_CODE")
+        if not code or not _codes_match(text, code):
+            return False
+        _set_keys_in_file(_ENV_FILE, {"TELEGRAM_OWNER_CHAT_ID": str(chat_id),
+                                          "TELEGRAM_PAIR_CODE": ""})
+        if _resolve_owner_chat_id() != chat_id:
+            return None
     return True
 
 
 def _get_models_for_provider(provider_id: str) -> list:
-    """Read MODEL_MAPPINGS from AutoCua/llm_provider/<id>/view.py
-    and return non-hidden entries as [{id, display_name}, …]."""
+    """Read MODEL_MAPPINGS from AutoCua/llm_provider/<id>/view.py (or what
+    its listed_models() returns, where it has one: Ollama's pulled models)
+    and return non-hidden entries as [{id, display_name}, …]. An id too long
+    for a button's 64-byte callback_data ("model:<id>") is left out, as
+    Telegram would refuse the whole keyboard."""
     try:
         mod = importlib.import_module(
             f"AutoCua.llm_provider.{provider_id}.view"
         )
-        mappings = getattr(mod, "MODEL_MAPPINGS", {})
+        listed = getattr(mod, "listed_models", None)
+        mappings = listed() if callable(listed) else getattr(mod, "MODEL_MAPPINGS", {})
         return [
             {"id": mid, "display_name": info.get("display_name", mid)}
             for mid, info in mappings.items()
             if not info.get("hidden", False)
+            and len(f"model:{mid}".encode("utf-8")) <= 64
         ]
     except Exception:
         return []
@@ -218,8 +278,9 @@ def _get_models_for_provider(provider_id: str) -> list:
 #   "queue":            list[str],  # tasks waiting to run, FIFO
 #   "pending":          dict[str, str],  # pending_id → task awaiting Yes/No
 #   "pending_counter":  int,         # monotonic id source for pending + pending_continue
-#   "history":          dict | None,  # prior-run agent memory, RAM only (the
-#                                     # AgentService prior_history contract shape)
+#   "history":          dict | None,  # the app chat to go on with: {"session_id",
+#                                     # "task", "done_message"}; the memory itself
+#                                     # is that saved chat
 #   "pending_continue": dict[str, str],  # pending_id → task awaiting Continue/Fresh
 # }
 _chat_state: dict = {}
@@ -237,6 +298,8 @@ def _maybe_run_next_queued(chat_id: int, bot, loop) -> None:
     """If this chat is ready and has a queued task, pop the next one and
     start it. Threadsafe — called from both _run_agent's finally (worker
     thread) and the q+ callback (asyncio loop)."""
+    if not _is_owner_chat(chat_id):
+        return  # disconnected since the task was queued: nobody is obeyed
     with _state_lock:
         state = _chat_state.get(chat_id)
         if not state:
@@ -271,52 +334,6 @@ def _maybe_run_next_queued(chat_id: int, bot, loop) -> None:
     ).start()
 
 
-def _build_prior_history(task, assistant_messages, tool_responses,
-                         status, message, prior_task=None,
-                         sub_agent_last_id=None):
-    """In-RAM twin of agent_conversation's _build_history — that one persists
-    to disk and surfaces in the desktop chat sidebar, which the Telegram
-    surface deliberately avoids. Packages a finished run's memory lists into
-    the prior_history dict AgentService expects, capped with the synthetic
-    terminal bridge step + None tool slot. The bridge JSON must contain
-    computer_use's _BRIDGE_SIGNATURE ('"next_goal": "Previous run concluded.')
-    verbatim, or the <updated_user_request> run-marker logic silently stops
-    firing on resume. Returns None when the run produced no
-    steps — the caller keeps the previous memory then. prior_task freezes the
-    ORIGINAL run-1 objective across continuations."""
-    full_assistant = list(assistant_messages or [])
-    if not full_assistant:
-        return None
-    tools = list(tool_responses or [])
-    if len(tools) < len(full_assistant):
-        tools += [None] * (len(full_assistant) - len(tools))
-    else:
-        tools = tools[:len(full_assistant)]
-    message = message or ""
-    if status == "success":
-        done_message = f"Task completed: {message}".strip().rstrip(":")
-    elif status == "error":
-        done_message = f"Agent terminated (error / provider): {message}".strip().rstrip(":")
-    else:
-        done_message = f"Agent stopped before completing: {message}".strip().rstrip(":")
-    full_assistant.append(json.dumps({
-        "memory": done_message,
-        "next_goal": "Previous run concluded. Awaiting the user's next request; resume from this point.",
-    }, ensure_ascii=False, indent=2))
-    tools.append(None)
-    history = {
-        "version": 1,
-        "task": prior_task or task,
-        "assistant_messages": full_assistant,
-        "tool_responses": tools,
-        "done_message": done_message,
-    }
-    # The last sub-agent id handed out, so the ids keep counting on the next task
-    if sub_agent_last_id is not None:
-        history["sub_agent_last_id"] = int(sub_agent_last_id)
-    return history
-
-
 # ── Telegram handlers ────────────────────────────────────────────────────────
 
 def _build_online_text(providers: list) -> str:
@@ -336,7 +353,7 @@ async def _show_provider_picker(message):
     if not providers:
         await message.reply_text(
             "⚠️ No provider API keys found. Add at least one (e.g. "
-            "OPENROUTER_API_KEY=…) to api_key.txt or .env and try again."
+            "OPENROUTER_API_KEY=…) to the .env and try again."
         )
         return False
     buttons = [
@@ -349,48 +366,58 @@ async def _show_provider_picker(message):
     return True
 
 
-async def _discover_owner_from_updates(bot) -> int | None:
-    """Peek at the latest pending update on Telegram's servers and use its
-    chat_id as the owner. Lets the bot self-bootstrap on the very first run
-    after the chat-saving code was deployed, without requiring the user to
-    /start again. Safe to call before start_polling — uses offset=-1 which
-    Telegram supports as 'just the most recent update', and doesn't consume
-    updates from the polling updater's offset cursor."""
-    try:
-        updates = await bot.get_updates(offset=-1, limit=1, timeout=2)
-    except Exception:
-        logger.warning("owner discovery: get_updates failed", exc_info=True)
-        return None
-    for upd in updates:
-        chat = getattr(upd, "effective_chat", None)
-        if chat and chat.id:
-            return int(chat.id)
-    return None
+# When the bot came online. A message older than this waited on Telegram's
+# servers while the app was closed: it can still pair, but it is never
+# answered with the "not paired" line.
+_online_since = None
+# Chats already told that the bot is not paired, so a flood gets one reply.
+_told_not_paired: set = set()
+
+
+async def _pairing_step(update, text) -> bool:
+    """While the bot has no owner: pair it to the private chat that sends the
+    code, and obey nobody else (a stranger, a group, a channel, an edited
+    message). True when the bot has no owner, so the update ends here; False
+    when it is paired and the handler goes on as before."""
+    if _resolve_owner_chat_id() is not None:
+        return False
+    msg, chat = update.message, update.effective_chat
+    # The saved token must be the one this bot polls with: after Disconnect and
+    # Connect with another bot, the old polling thread pairs nobody.
+    if (_resolve_token() != update.get_bot().token or msg is None or chat is None
+            or chat.type != ChatType.PRIVATE):
+        return True
+    paired = _pair_if_code(chat.id, text)
+    if paired:
+        _told_not_paired.clear()
+        logger.info("paired with the chat that sent the code")
+        _chat_state[chat.id] = {"phase": "pick_provider"}
+        await msg.reply_text("✅ Paired. You can now control AutoCua from this Telegram account.")
+        if not await _show_provider_picker(msg):
+            _chat_state[chat.id] = {"phase": "idle"}
+    elif paired is None:
+        await msg.reply_text("❌ Could not save the pairing on the computer. Please try again.")
+    elif chat.id not in _told_not_paired and (_online_since is None or msg.date >= _online_since):
+        _told_not_paired.add(chat.id)
+        await msg.reply_text(
+            "This bot is not paired yet. On your computer, open AutoCua, go to "
+            "Settings > Remote Connection, and send me the code shown there."
+        )
+    return True
 
 
 async def _post_init(application) -> None:
     """Fires once after the bot finishes initialising (before polling starts).
     Used to message the saved owner: 'AutoCua online at …' + a fresh provider
-    picker — so the user doesn't have to send anything to get going."""
+    picker, so the user doesn't have to send anything to get going. With no
+    owner nobody is greeted, and a waiting update is never taken as the owner."""
+    global _online_since
+    # Whole seconds, like a message's date.
+    _online_since = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
     owner_id = _resolve_owner_chat_id()
     if not owner_id:
-        # Not saved yet — try to auto-discover from Telegram's pending updates.
-        # Works if the user has ever messaged the bot, even before the
-        # chat-saving code was deployed. Persist the result so we don't need
-        # to re-discover on every boot.
-        owner_id = await _discover_owner_from_updates(application.bot)
-        if owner_id:
-            try:
-                _save_owner_chat_id(owner_id)
-                logger.info(
-                    "owner discovery: saved chat_id=%s from getUpdates",
-                    owner_id,
-                )
-            except Exception:
-                logger.warning("owner discovery: could not persist chat_id", exc_info=True)
-    if not owner_id:
-        # No owner anywhere — they've never interacted with the bot. Stay
-        # silent; they'll register themselves with /start.
+        _stderr("not paired yet: send your bot the code shown in "
+                "Settings > Remote Connection")
         return
     bot = application.bot
     providers = _get_available_providers()
@@ -404,7 +431,7 @@ async def _post_init(application) -> None:
         try:
             await bot.send_message(
                 chat_id=owner_id,
-                text="⚠️ No provider API keys found. Add at least one to api_key.txt and /reset.",
+                text="⚠️ No provider API keys found. Add at least one to the .env and /reset.",
             )
         except Exception:
             pass
@@ -429,8 +456,10 @@ async def _post_init(application) -> None:
 
 async def start_cmd(update, ctx):
     chat_id = update.effective_chat.id
-    # Only the owner's chat is obeyed; the first chat to talk to the bot
-    # claims it (and is remembered so future boots can auto-greet it).
+    # No owner yet: only the code pairs the bot ("/start CODE" is what a
+    # t.me/<bot>?start=CODE link sends). Then only the owner's chat is obeyed.
+    if await _pairing_step(update, " ".join(ctx.args or [])):
+        return
     if not _is_owner_chat(chat_id):
         return
     _chat_state[chat_id] = {"phase": "pick_provider"}
@@ -455,6 +484,8 @@ async def reset_cmd(update, ctx):
 
 async def text_handler(update, ctx):
     chat_id = update.effective_chat.id
+    if await _pairing_step(update, update.message.text if update.message else ""):
+        return
     if not _is_owner_chat(chat_id):
         return
     state = _state(chat_id)
@@ -498,6 +529,13 @@ async def text_handler(update, ctx):
     task = (update.message.text or "").strip()
     if not task:
         return
+    # The chat to go on with is the app's; deleted there, there is nothing
+    # to continue, so the task starts fresh and the question is not asked.
+    history = state.get("history")
+    if history:
+        from AutoCua.agent_conversation.service import conversation
+        if not conversation.get_session(history.get("session_id")):
+            state["history"] = None
     if state.get("history"):
         # Memory from a previous session exists — ask before running. Phase
         # stays "ready"; the task is parked until the user answers. Multiple
@@ -767,17 +805,17 @@ def _run_agent(task, provider, model, chat_id, bot, loop, prior_history=None,
                run_state=None):
     """Run the agent and ping the chat when done. Streams scratchpad milestones
     back to the chat live while the agent works. Pops a compact pill so the
-    Windows user can see a Telegram task is running, and overlays the main app
-    window with a "Currently occupied by Telegram" state. Restores phase to
-    'ready'. prior_history seeds the agent with the previous run's memory
-    (continue-session flow); the finished run's memory is captured back into
+    Windows user can see a Telegram task is running, and the app shows the task as a
+    message sent from its chat box, "sent via: Telegram" over it, and runs it
+    like one (ui/service.py start_run_from_telegram). Restores phase to
+    'ready'. prior_history names the chat to go on with (continue-session flow:
+    its session_id); the finished run's chat and done line are kept in
     _chat_state["history"] for the next task. run_state is the chat's state
     dict at spawn time — the finally block only writes back if it is still
     the live dict (identity check), so a /reset mid-run can't be undone by
     this run finishing later."""
-    # Compact "Telegram task in progress" indicator + "occupied" overlay on
-    # the main window. Both are best-effort — never let UI fluff block the
-    # actual task.
+    # Compact "Telegram task in progress" indicator. Best-effort — never let
+    # UI fluff block the actual task.
     from AutoCua.windows.remote_connection.banner import StatusBanner, CoderBannerManager
     task_banner = StatusBanner(compact=True)
     try:
@@ -788,20 +826,6 @@ def _run_agent(task, provider, model, chat_id, bot, loop, prior_history=None,
     # todo checklist + minion spinner rows) while the main agent is halted in
     # cli_await, then collapses back. Drives the same task_banner. Best-effort.
     coder_mgr = CoderBannerManager(task_banner)
-    # Fade the AutoCua UI away and show the Telegram "occupied" overlay (orb +
-    # message) on the main window instead of minimising it. We talk to pywebview
-    # directly via its global `windows` list rather than importing from app.py —
-    # `python app.py` makes app.py the __main__ module, so `from app import …`
-    # would re-import a *second* copy of app.py whose webview_window is still
-    # None, and the call would silently no-op. evaluate_js from this worker
-    # thread is the same path app.py's send_*_to_frontend helpers already use.
-    try:
-        import webview as _webview
-        if _webview.windows:
-            _webview.windows[0].evaluate_js(
-                "window.telegramOccupiedShow && window.telegramOccupiedShow()")
-    except Exception:
-        logger.warning("could not show Telegram occupied overlay", exc_info=True)
 
     # Reset the milestone scratchpad to empty before starting the monitor.
     # AgentService.__init__ wipes the entire scratchpad/ directory in
@@ -818,7 +842,7 @@ def _run_agent(task, provider, model, chat_id, bot, loop, prior_history=None,
     except Exception:
         logger.warning("could not reset milestone scratchpad", exc_info=True)
     start_pos = 0
-    agent = None
+    outcome = {}            # the app's ending: status, message, the chat's session_id
     run_status = "error"
     run_message = ""
     stop_event = threading.Event()
@@ -831,29 +855,10 @@ def _run_agent(task, provider, model, chat_id, bot, loop, prior_history=None,
     monitor.start()
 
     try:
-        # Imported lazily — pulls in tree/element → skimage etc., which we
-        # don't want to load until a task actually runs.
-        from AutoCua.windows.agent.computer_use.service import AgentService
-
-        # Look up the runtime API key for the chosen provider so
-        # LLMManager doesn't fall back to an os.getenv() that the user
-        # never set. Mirrors app.py's get_provider_api_key path —
-        # Telegram users edit api_key.txt (or use the AutoCua Settings
-        # panel), they don't export env vars, so without passing
-        # `api_key=` here the agent dies before its first scan with
-        # "X API key not provided and not found in .env file".
-        # _get_available_providers already gated the picker to non-
-        # empty keys, so the lookup is guaranteed to return a value.
-        provider_key_name = PROVIDER_KEY_MAP.get(provider)
-        provider_keys = _read_all_keys(_API_KEY_FILE)
-        provider_api_key = (
-            provider_keys.get(provider_key_name) if provider_key_name else None
-        )
-
         # Pipe each step's formatted response (thinking + next_goal +
         # memory, with action stripped) into the compact banner.
-        # The agent already calls text_callback at
-        # computer_use/service.py with exactly this content — same path the
+        # The agent already calls text_callback with exactly this content
+        # (AutoCua/computer/service.rs). It is the same path the
         # frontend's streamAgentText uses in app.py. update() forwards via
         # the MSG stdin command to the banner subprocess; the call returns
         # quickly so the agent loop never blocks on it.
@@ -863,20 +868,30 @@ def _run_agent(task, provider, model, chat_id, bot, loop, prior_history=None,
             except Exception:
                 logger.warning("banner.update failed", exc_info=True)
 
-        agent = AgentService(
-            provider=provider,
-            model=model,
-            save_conversation=False,
-            api_key=provider_api_key,
+        # The run goes through the app, as a message sent from its chat box
+        # does: the page shows the task with "sent via: Telegram" over it, the
+        # run's screens and reply, and keeps the chat. The bot only adds its
+        # banner and the reply to the phone. The chat goes on from the last
+        # run's (continue) or starts new (fresh): prior_history's session_id.
+        from AutoCua.ui import service as app_service
+        finished = threading.Event()
+
+        def _done(run_outcome, session_id):
+            outcome.update(run_outcome or {})
+            outcome["session_id"] = session_id
+            finished.set()
+
+        code, started = app_service.start_run_from_telegram(
+            task, provider, model,
+            session_id=(prior_history or {}).get("session_id"),
             text_callback=_banner_update,
             cli_callback=coder_mgr.handle_event,
-            prior_history=prior_history,
+            on_done=_done,
         )
-        # process_request returns {"status", "message"}: "success" only when a
-        # `done` action ran, "error" on a critical failure (e.g. the API key is
-        # wrong and every attempt 401s), "incomplete" otherwise. Without this we
-        # always sent "✅ Done." even when the agent never actually ran.
-        result = agent.process_request(task)
+        if code != 200 or started.get("status") != "started":
+            raise RuntimeError(started.get("error") or f"the app did not start the run ({code})")
+        finished.wait()
+        result = {"status": outcome.get("status") or "error", "message": outcome.get("message") or ""}
         # Stop the monitor BEFORE the done message so the final scratchpad
         # sweep happens first — keeps the chat in correct chronological order.
         stop_event.set()
@@ -916,30 +931,20 @@ def _run_agent(task, provider, model, chat_id, bot, loop, prior_history=None,
             coder_mgr.close_all()
         except Exception:
             pass
-        # Restore the main UI — hide the "occupied" overlay. If a queued task
-        # follows, its _run_agent start re-shows it almost immediately (at worst
-        # a brief flicker between back-to-back tasks).
-        try:
-            import webview as _webview
-            if _webview.windows:
-                _webview.windows[0].evaluate_js(
-                    "window.telegramOccupiedHide && window.telegramOccupiedHide()")
-        except Exception:
-            pass
-        # Capture this run's memory for the next task — on EVERY ending
-        # (success / error / incomplete / exception), matching the desktop
-        # save_run semantics. Built outside the lock (pure function).
+        # What the next task needs of this run: the app keeps the memory (the
+        # saved chat); the bot keeps which chat to go on with, and how the run
+        # ended for the continue / start fresh question. None when the run
+        # never started: the previous chat stays.
         new_history = None
-        try:
-            if agent is not None:
-                new_history = _build_prior_history(
-                    task, agent.assistant_messages, agent.tool_responses,
-                    run_status, run_message,
-                    prior_task=(prior_history or {}).get("task"),
-                    sub_agent_last_id=getattr(agent, "sub_agent_last_id", None),
-                )
-        except Exception:
-            logger.warning("could not capture agent memory", exc_info=True)
+        if outcome.get("session_id"):
+            if run_status == "success":
+                done_message = f"Task completed: {run_message}"
+            elif run_status == "error":
+                done_message = f"Agent terminated (error / provider): {run_message}"
+            else:
+                done_message = f"Agent stopped before completing: {run_message}"
+            new_history = {"session_id": outcome["session_id"], "task": task,
+                           "done_message": done_message.strip().rstrip(":")}
         with _state_lock:
             state = _chat_state.get(chat_id)
             # "state is run_state" gates on THIS run still owning the chat:
@@ -971,12 +976,13 @@ async def _on_error(update, context):
 
 # ── TLS verification for the Telegram connection ──────────────────────────
 # Some machines run HTTPS interception (antivirus / corporate proxy) whose
-# root cert isn't in certifi, or has malformed Basic Constraints that fail
-# OpenSSL's strict validation. There, verification genuinely cannot succeed
-# and the bot dies with "CERTIFICATE_VERIFY_FAILED: unable to get local issuer
-# certificate". We probe once at startup, prefer secure verification, and fall
-# back to verify=False (with a loud warning) ONLY when nothing else works — so
-# machines without interception stay fully secure.
+# root cert isn't in certifi. There the bot died with "CERTIFICATE_VERIFY_FAILED:
+# unable to get local issuer certificate". We probe once at startup
+# (utils/tls.py): certifi's bundle, then the Windows certificate store, which
+# holds the interceptor's root. Verification is never turned off: when even
+# Windows rejects the certificate, the bot does not start, and the message
+# says what to do. A certificate error is exactly what an attacker in the
+# middle of the connection produces, so it must never weaken the connection.
 _SSL_VERIFY_UNSET = object()
 _SSL_VERIFY = _SSL_VERIFY_UNSET
 
@@ -984,48 +990,22 @@ _SSL_VERIFY = _SSL_VERIFY_UNSET
 def _telegram_ssl_verify():
     """Return the httpx `verify` setting for talking to api.telegram.org.
 
-    Probes (cached): certifi bundle → OS trust store → verify=False."""
+    Probes (cached): certifi bundle → Windows certificate store. Raises
+    TLSError when neither verifies the host."""
     global _SSL_VERIFY
     if _SSL_VERIFY is not _SSL_VERIFY_UNSET:
         return _SSL_VERIFY
-    import httpx
-    probe = "https://api.telegram.org"
-    candidates = []
     try:
-        import certifi
-        candidates.append(certifi.where())
+        verify = verified_context("https://api.telegram.org")
+    except TLSError:
+        raise
     except Exception:
-        pass
-    try:
-        import ssl
-        candidates.append(ssl.create_default_context())
-    except Exception:
-        pass
-    cert_error = False
-    for verify in candidates:
-        try:
-            httpx.get(probe, verify=verify, timeout=6)
-            _SSL_VERIFY = verify
-            return verify
-        except Exception as exc:
-            msg = str(exc).upper()
-            if "SSL" in msg or "TLS" in msg or "CERTIFICATE" in msg:
-                cert_error = True
-            continue
-    if not cert_error:
         # No certificate problem seen, just no network right now (offline,
         # a VPN reconnecting). Keep verification on and do not cache, so
         # the bot's next start attempt probes again.
-        return candidates[0] if candidates else True
-    _stderr(
-        "WARNING: can't verify TLS to Telegram — your machine appears to run "
-        "HTTPS interception (antivirus / corporate proxy) with a certificate "
-        "Python rejects. Connecting WITHOUT certificate verification so the "
-        "bot works. To restore secure verification, turn off HTTPS/SSL "
-        "scanning for api.telegram.org in your antivirus or proxy."
-    )
-    _SSL_VERIFY = False
-    return False
+        return True
+    _SSL_VERIFY = verify
+    return verify
 
 
 def _build_telegram_app(token: str):
@@ -1054,7 +1034,10 @@ def _build_telegram_app(token: str):
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("reset", reset_cmd))
     app.add_handler(CallbackQueryHandler(callback_handler))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
+    # New messages only: an edit, a channel post, or a business or guest
+    # message (whose chat id can equal the owner's) never reaches text_handler.
+    app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND,
+                                   text_handler))
     return app
 
 
@@ -1076,8 +1059,7 @@ async def _run_bot_until_stopped(tg_app):
 
     Order matches what run_polling() does internally:
       initialize → start → post_init → start_polling.
-    We call _post_init BEFORE start_polling so its bot.get_updates(offset=-1)
-    auto-discovery doesn't race with the updater's own polling loop.
+    _post_init runs before start_polling, as it does in run_polling().
     """
     await tg_app.initialize()
     await tg_app.start()
@@ -1092,7 +1074,7 @@ async def _run_bot_until_stopped(tg_app):
     # network hiccup, so a started app is never torn down and rebuilt.
     await tg_app.updater.start_polling(allowed_updates=Update.ALL_TYPES,
                                        bootstrap_retries=-1)
-    _stderr("polling loop is live — send your bot a message")
+    _stderr("polling loop is live")
     # Park here forever (daemon thread; killed on app exit).
     await asyncio.Event().wait()
 
@@ -1110,8 +1092,8 @@ def start_bot() -> None:
     token = _resolve_token()
     if not token:
         _stderr(
-            "BOT NOT STARTED — TELEGRAM_BOT_TOKEN not found in env, .env, or "
-            "api_key.txt. Paste your @BotFather token into one of those files."
+            f"BOT NOT STARTED: TELEGRAM_BOT_TOKEN not found in {_ENV_FILE}. "
+            "Connect the bot in Settings, or paste your @BotFather token there."
         )
         return
     # Never include any part of the token in user-facing output: in the compiled
@@ -1149,6 +1131,11 @@ def start_bot() -> None:
                         f"{str(e).replace(token, '<token>')[:160]}) — retrying in {delay}s")
                 time.sleep(delay)
                 delay = min(delay * 2, 60)
+            except TLSError as e:
+                # Even Windows rejects the certificate HTTPS is re-signed
+                # with: never connect unverified. Start again once fixed.
+                _stderr(f"BOT NOT STARTED: {e}")
+                return
             except Exception as e:
                 _stderr(f"BOT CRASHED: {e!r}")
                 traceback.print_exc(file=sys.stderr)
@@ -1163,10 +1150,13 @@ def main():
     token = _resolve_token()
     if not token:
         raise SystemExit(
-            f"TELEGRAM_BOT_TOKEN not found in {_API_KEY_FILE}\n"
+            f"TELEGRAM_BOT_TOKEN not found in {_ENV_FILE}\n"
             "(create the bot via @BotFather first, then add the token to that file)."
         )
     tg_app = _build_telegram_app(token)
+    code = _pair_code()
+    if code:
+        print(f"Not paired yet. Send this code to your bot in Telegram: {code}", flush=True)
     logger.info("Telegram bot polling started (main thread)")
     tg_app.run_polling(allowed_updates=Update.ALL_TYPES)
 

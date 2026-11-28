@@ -12,11 +12,11 @@
 // block). Image-less turns (a web SEARCH or a sub-agent turn, neither of which takes a
 // screenshot) pass hasImage:false to skip screenshot+mapping.
 //
-// Four agents drive this: computer use, Shell use, iOS, and the browser agent. The last
-// one is Rust and emits the same five events from AutoCua/web/agent/main_driver/service.rs;
+// Four agents drive this: computer use, Coder, iOS, and the browser agent. The last
+// one is Rust and emits the same five events from AutoCua/browser/agent/main_driver/service.rs;
 // it always scans, so its turns are always hasImage:true. Three of them send a tool called
 // `click` and two send `scroll`, meaning the same name has to draw different logos per
-// agent — see mobileRun / webRun and toolSpec.
+// agent — see mobileRun / browserRun and toolSpec.
 //
 // The chain stays EMPTY on app start and only animates while an agent run is driving it.
 // A built-in demo exists but is opt-in only (window.toolFlow.startTest()).
@@ -284,12 +284,9 @@
         };
     }
 
-    // Apple terminal — window + ">" prompt + Apple logo (shape 'sh'). Build the
-    // glyph path once; single-colour so it rides the vecPainter wrapper.
-    var APPLE_PATH = (typeof Path2D !== 'undefined')
-        ? new Path2D("M12.152 6.896c-.948 0-2.415-1.078-3.96-1.04-2.04.027-3.91 1.183-4.961 3.014-2.117 3.675-.546 9.103 1.519 12.09 1.013 1.454 2.208 3.09 3.792 3.039 1.52-.065 2.09-.987 3.935-.987 1.831 0 2.35.987 3.96.948 1.637-.026 2.676-1.48 3.676-2.948 1.156-1.688 1.636-3.325 1.662-3.415-.039-.013-3.182-1.221-3.22-4.857-.026-3.04 2.48-4.494 2.597-4.559-1.429-2.09-3.623-2.324-4.39-2.376-2-.156-3.675 1.09-4.61 1.09zM15.53 3.83c.843-1.012 1.4-2.427 1.245-3.83-1.207.052-2.662.805-3.532 1.818-.78.896-1.454 2.338-1.273 3.714 1.338.104 2.715-.688 3.559-1.701z")
-        : null;
-    function vecApple(ctx) {
+    // Script — window + ">" prompt + two indented script lines (shape
+    // 'script', "executing applescript"). No logo: Apple's is not ours to draw.
+    function vecScript(ctx) {
         ctx.lineWidth = 3.5; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
         ctx.beginPath();
         if (ctx.roundRect) ctx.roundRect(-35, -25, 70, 50, 4); else ctx.rect(-35, -25, 70, 50);
@@ -297,7 +294,9 @@
         ctx.beginPath(); ctx.moveTo(-35, -15); ctx.lineTo(35, -15); ctx.stroke();   // top bar
         ctx.lineWidth = 3;
         ctx.beginPath(); ctx.moveTo(-26, -9); ctx.lineTo(-21, -5); ctx.lineTo(-26, -1); ctx.stroke(); // ">"
-        if (APPLE_PATH) { ctx.save(); ctx.translate(0, 4); ctx.scale(1.3, 1.3); ctx.translate(-12, -12); ctx.fill(APPLE_PATH); ctx.restore(); }
+        [[-14, 18, -5], [-14, 8, 5], [-26, 12, 15]].forEach(function (L) {
+            ctx.beginPath(); ctx.moveTo(L[0], L[2]); ctx.lineTo(L[1], L[2]); ctx.stroke();
+        });
     }
 
     // Terminal shell — window + ">" prompt + three output lines (shape 'cl').
@@ -863,10 +862,10 @@
     }
 
 
-    // ---- web agent logos -------------------------------------------------
+    // ---- browser agent logos ---------------------------------------------
     // The browser has no pointer to borrow from the desktop agents: a page
     // click is a mouse click, not the iOS finger, and a tab is a thing of its
-    // own. These seven are drawn for the browser and used only by a web run.
+    // own. These seven are drawn for the browser and used only by a browser run.
 
     // click: the left button presses on a rhythm, with a shockwave off the corner
     function mouseClickPainter() {
@@ -1628,7 +1627,7 @@
         globe:  globePainter,
         composing: composingPainter,                // undulating sash — the "thinking" beat
         agent:  agentPainter,                       // mascot head (blinking)
-        apple:  function () { return vecPainter(vecApple); },
+        script: function () { return vecPainter(vecScript); },
         shell:  function () { return vecPainter(vecShell); },
         clock:    function () { return vecPainter(vecClock); },
         keyboard: function () { return vecPainter(vecKeyboard); },
@@ -1653,7 +1652,7 @@
         phonePause:  function () { return rotatePhonePainter(drawPauseSign); },
         phoneClose:  function () { return rotatePhonePainter(drawCrossSign); },
         phoneCheck:  function () { return rotatePhonePainter(drawTimelineSign, true); },
-        // web (browser) logos
+        // browser agent logos
         mouseClick:  mouseClickPainter,              // a page click, not the iOS finger
         holdClick:   holdClickPainter,               // button held, clock counting
         newTab:      newTabPainter,
@@ -1695,7 +1694,7 @@
         { shape: 'keyboard',label: 'pressing hotkeys' },
         { shape: 'globe',   label: 'searching the web' },
         { shape: 'agent',   label: 'sub agent trigger' },
-        { shape: 'apple',   label: 'executing applescript' },
+        { shape: 'script',  label: 'executing applescript' },
         { shape: 'shell',   label: 'executing shell' },
         { shape: 'appbox',  label: 'opening app' },
         { shape: 'camera',  label: 'taking a snapshot' },
@@ -1737,9 +1736,10 @@
         minion:       { shape: 'agent',    label: 'sub agent trigger' },
         agent_wait:   { shape: 'clock',    label: 'waiting for sub-agents' },
         shell:        { shape: 'shell',    label: 'executing shell' },
-        applescript:  { shape: 'apple',    label: 'executing applescript' },
+        applescript:  { shape: 'script',   label: 'executing applescript' },
         todo_list:    { shape: 'todo',     label: 'created todo' },
         update_todo:  { shape: 'todoUpd',  label: 'updated todo' },
+        rewrite_todo: { shape: 'todoUpd',  label: 'rewrote a todo line' },
         scratchpad:   { shape: 'book',     label: 'saving to agent memory' },
         done:         { shape: 'loader',   label: 'done', tick: true },  // reuse the packet tick
         vault:        { shape: 'vault',    label: 'unlocking the vault' },
@@ -1747,10 +1747,12 @@
         // click taps an element by [id], ground_click a raw point: the same finger.
         click:        { shape: 'tap',      label: 'tapping the screen' },
         ground_click: { shape: 'tap',      label: 'tapping the screen' },
-        // web (browser) tool names — the browser driver's own set, from
-        // AutoCua/web/controller/view.rs. `input`, `scroll`, `wait`,
-        // `scratchpad`, `todo_list`, `update_todo` and `done` are already above
-        // and resolve correctly for a web run; `click` and `scroll` collide with
+        // Android's system Back: a press of the phone's back button, the same finger.
+        back:         { shape: 'tap',      label: 'going back' },
+        // browser agent tool names — the browser driver's own set, from
+        // AutoCua/browser/controller/view.rs. `input`, `scroll`, `wait`,
+        // `scratchpad`, `todo_list`, `update_todo`, `rewrite_todo` and `done` are already above
+        // and resolve correctly for a browser run; `click` and `scroll` collide with
         // names another agent owns and are re-pointed in toolSpec below.
         keyboard:     { shape: 'keyboard',    label: 'pressing hotkeys' },
         hold_click:   { shape: 'holdClick',   label: 'holding a click' },
@@ -1849,7 +1851,7 @@
        (window.toolFlow): it reads the agent-mode picker, counts its tools
        ("N tools used"), marks its box .flow-started and has the opt-in demo.
        Any other is a sub-agent box's chain (window.createToolFlow): opts.kind
-       ('web' or 'mobile') fixes its logos, and it does none of those.
+       ('browser' or 'mobile') fixes its logos, and it does none of those.
        attach(root) gives it its elements; until then onFlow does nothing.
        ===================================================================== */
     function createFlow(opts) {
@@ -1930,7 +1932,7 @@
         var todoCreateCount = 0;   // # of create-todo (todo_list) calls this run — 2nd+ shows "overwrote todo"
         // True while the current run is a Mobile-use run — read once at run_start from
         // the agent-mode picker's DOM mirror (same source chat_input.js sends the backend).
-        // A sub-agent box's chain takes it (and webRun) from its kind instead.
+        // A sub-agent box's chain takes it (and browserRun) from its kind instead.
         var mobileRun = false;
         function isMobileRun() {
             var mw = document.getElementById('agentModeWrap');
@@ -1939,10 +1941,10 @@
         // Same trick for the browser agent. Three agents send a tool called `click`
         // and two send `scroll`, so the chain has to know which one is driving it
         // before it can pick the right logo (see toolSpec).
-        var webRun = false;
-        function isWebRun() {
+        var browserRun = false;
+        function isBrowserRun() {
             var mw = document.getElementById('agentModeWrap');
-            return !!(mw && mw.dataset.mode === 'web');
+            return !!(mw && mw.dataset.mode === 'browser');
         }
 
         function clearArr(a) { for (var i = 0; i < a.length; i++) clearTimeout(a[i]); a.length = 0; }
@@ -2080,7 +2082,7 @@
             // the iOS finger, because the iOS driver sends that flat name, and the
             // browser driver sends it too meaning a mouse click on a page. Without
             // this a browser click would draw a phone.
-            if (webRun) {
+            if (browserRun) {
                 if (name === 'click') return { shape: 'mouseClick', label: 'clicking' };
                 if (name === 'scroll') return { shape: 'mouse', label: 'scrolling the page' };
             }
@@ -2118,8 +2120,8 @@
             switch (event) {
                 case 'run_start':
                     // the main chain asks the picker which agent drives it; a sub-agent box's chain knows its kind
-                    if (main) { mobileRun = isMobileRun(); webRun = isWebRun(); }
-                    else { mobileRun = opts.kind === 'mobile'; webRun = opts.kind === 'web'; }
+                    if (main) { mobileRun = isMobileRun(); browserRun = isBrowserRun(); }
+                    else { mobileRun = opts.kind === 'mobile'; browserRun = opts.kind === 'browser'; }
                     stopDemo(); clearChain();
                     runActive = true;                             // after clearChain — it clears the flag
                     if (zoneEl) zoneEl.classList.add('flow-started');
@@ -2177,7 +2179,7 @@
     };
     // A sub-agent box's own chain (container/sub_agents/sub_agents.js). rootEl holds
     // .tool-flow > .tool-flow-tree, the same markup as the main tool panel; kind
-    // ('web' or 'mobile') fixes its click and scroll logos. It is driven like the
+    // ('browser' or 'mobile') fixes its click and scroll logos. It is driven like the
     // main one (onFlow, run-scoped) but counts no tools and has no demo or heading;
     // dispose() ends it for good.
     window.createToolFlow = function (rootEl, o) {

@@ -7,8 +7,8 @@ They are Apache-2.0 and could legally be vendored; they are not, because a
 weight file pushed to the repository sits in its history for good, and a few
 re-exports would fill the project's storage. So they live under
 AutoCua/linux/tree/models/ (gitignored) and are fetched from the author's
-own Hugging Face repositories the first time a scan needs them — exactly what
-wda.py does for WebDriverAgent on iOS. See THIRD_PARTY_NOTICES.md.
+own Hugging Face repositories the first time a scan needs them, after a yes
+on the terminal. See THIRD_PARTY_NOTICES.md.
 
 Every file is pinned three ways: the upstream commit it is fetched from, its
 byte size, and its SHA-256, checked before the file is renamed into place. A
@@ -29,6 +29,8 @@ import threading
 import urllib.request
 from pathlib import Path
 from typing import NamedTuple
+
+from AutoCua.utils.consent import allow_download
 
 
 class Model(NamedTuple):
@@ -182,6 +184,12 @@ def ensure_ocr_models(names=TIERS[DEFAULT_TIER]) -> bool:
         return True
 
     with _LOCK:
+        missing = [n for n in names if not _present(n)]
+        if missing and not allow_download("the OCR models, " + " and ".join(_describe(n) for n in missing),
+                                          "PaddlePaddle on Hugging Face (huggingface.co/PaddlePaddle)",
+                                          log=lambda text: print(f"🔤 {text}", flush=True)):
+            print("🔤 The scan goes on without OCR.", flush=True)
+            return False
         for name in names:
             # Another thread may have finished while we waited on the lock,
             # and another PROCESS may have written the files meanwhile —

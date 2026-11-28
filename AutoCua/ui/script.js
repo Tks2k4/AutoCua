@@ -33,7 +33,11 @@ document.addEventListener('DOMContentLoaded', () => {
         perplexity: null,
         together: null,
         cerebras: null,
-        aws: null
+        requesty: null,
+        aws: null,
+        hcompany: null,
+        ollama: null,
+        specstream: null
     };
 
 
@@ -368,6 +372,34 @@ document.addEventListener('DOMContentLoaded', () => {
         })
         .catch(err => console.error('Failed to load key status:', err));
 
+    // Google Chrome is never downloaded (utils/chrome.py): while it is not
+    // installed, a small popup says so once the intro is over (/api/chrome).
+    const showChromePopup = (message) => {
+        if (document.getElementById('chromePopup')) return;
+        const overlay = document.createElement('div');
+        overlay.id = 'chromePopup';
+        overlay.className = 'chrome-popup-overlay';
+        overlay.innerHTML = '<div class="chrome-popup" role="alertdialog" aria-modal="true">'
+            + '<p class="chrome-popup-text"></p>'
+            + '<button type="button" class="chrome-popup-ok">OK</button></div>';
+        overlay.querySelector('.chrome-popup-text').textContent = message;
+        overlay.querySelector('.chrome-popup-ok').addEventListener('click', () => overlay.remove());
+        document.body.appendChild(overlay);
+    };
+    fetch('/api/chrome')
+        .then(res => res.json())
+        .then(d => {
+            if (d.installed !== false) return;
+            const message = d.message || 'Chrome is not installed on this system. Please install it.';
+            // After the intro: the splash is removed once it has faded out
+            const whenSplashGone = () => {
+                if (document.getElementById('splashOverlay')) return setTimeout(whenSplashGone, 300);
+                showChromePopup(message);
+            };
+            whenSplashGone();
+        })
+        .catch(err => console.error('Failed to check for Chrome:', err));
+
     // Wire the chat-box drop-up (model picker) once chat_input.js injects it. It
     // reuses makeDropdown; picking a model calls setModel. Clicking it with no
     // provider set nudges the user to Settings.
@@ -409,7 +441,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const input = row.querySelector('.settings-provider-input');
         const deleteBtn = row.querySelector('.settings-delete-btn');
         const provider = row.dataset.provider;
-        const placeholders = { openrouter: 'sk-or-...', groq: 'gsk_...', openai: 'sk-...', anthropic: 'sk-ant-...', google: 'AIza...', cerebras: 'csk-...', aws: 'ABSK...' };
+        const placeholders = { openrouter: 'sk-or-...', groq: 'gsk_...', openai: 'sk-...', anthropic: 'sk-ant-...', google: 'AIza...', cerebras: 'csk-...', aws: 'ABSK...', hcompany: 'hk-...' };
         input.value = '';
         input.placeholder = placeholders[provider] || 'Enter API key...';
         input.disabled = false;
@@ -598,12 +630,37 @@ document.addEventListener('DOMContentLoaded', () => {
         setTimeout(() => showSettingsView('menu'), 300);
     };
 
+    // Ollama's row in API Keys (index.tsx #ollamaStatus): it runs the model on
+    // this machine and needs no key, so the row says whether the Ollama app
+    // answers and how many models it offers; hovering lists them.
+    const loadOllamaStatus = () => {
+        const box = document.getElementById('ollamaStatus');
+        if (!box) return;
+        const text = box.querySelector('.settings-local-text');
+        fetch('/api/ollama/status')
+            .then(res => res.json())
+            .then(s => {
+                const models = s.models || [];
+                box.classList.toggle('running', !!s.running);
+                text.textContent = s.running
+                    ? 'Running · ' + models.length + (models.length === 1 ? ' model' : ' models') + ' · no API key needed'
+                    : 'Not running · open the Ollama app · no API key needed';
+                box.title = s.running ? models.join('\n') : 'Ollama does not answer at ' + (s.host || 'this computer');
+            })
+            .catch(() => {
+                box.classList.remove('running');
+                text.textContent = 'On this computer · no API key needed';
+                box.title = '';
+            });
+    };
+
     if (settingsOverlay) {
         // The settings button now lives in the left bar (settings/ component);
         // it emits 'open-settings'. The overlay + its data loaders stay here.
         document.addEventListener('open-settings', () => {
             // Flat layout: populate every section up front (no menu/nesting).
             loadKeyStatus();
+            loadOllamaStatus();
             populateProviderSelect();
             loadRemoteStatus();
             settingsOverlay.classList.add('active');
@@ -669,8 +726,9 @@ document.addEventListener('DOMContentLoaded', () => {
                     // Key exists => model selection should now be possible. If the user
                     // hadn't picked a provider yet, auto-select the one they just keyed so
                     // the chat model drop-up unlocks immediately (no separate provider step).
-                    if (!selectedProvider && savedProviders.length) {
-                        setProvider(savedProviders[0]);
+                    const firstLlm = savedProviders.find(id => providersData.some(p => p.id === id));
+                    if (!selectedProvider && firstLlm) {
+                        setProvider(firstLlm);
                     }
                     resetSettingsToMenu();
                     if (selectedProvider && selectedModel) {
@@ -725,13 +783,41 @@ document.addEventListener('DOMContentLoaded', () => {
             remoteToggleBtn.classList.toggle('disconnect', telegramConnected);
         }
 
+        // Connected but not paired yet: the code to send the bot (the Connect
+        // banner shows it too). The bot obeys only the chat that sends it.
+        const remotePair = document.createElement('div');
+        remotePair.className = 'remote-instruction';
+        remotePair.style.display = 'none';
+        if (remoteSetup) remoteSetup.appendChild(remotePair);
+        let pairCheckTimer = null;
+
+        function showPairCode(data) {
+            clearTimeout(pairCheckTimer);
+            remotePair.textContent = '';
+            remotePair.style.display = 'none';
+            if (!data || !data.connected || !data.pair_code) return;
+            const bot = data.bot_username ? '@' + data.bot_username : 'your bot';
+            const code = document.createElement('strong');
+            code.textContent = data.pair_code;
+            code.style.whiteSpace = 'nowrap';
+            code.style.webkitUserSelect = 'all';   // one click selects the whole code
+            code.style.userSelect = 'all';
+            remotePair.append(`Not paired yet. Send this code to ${bot} in Telegram: `, code);
+            remotePair.style.display = 'block';
+            // Check again while Settings is open, so the line goes away once
+            // the code is sent and the bot is paired.
+            pairCheckTimer = setTimeout(() => {
+                if (settingsOverlay && settingsOverlay.classList.contains('active')) loadRemoteStatus();
+            }, 3000);
+        }
+
         function loadRemoteStatus() {
             if (remoteSetup) remoteSetup.style.display = 'flex';
             if (remoteInstructions) remoteInstructions.style.display = 'none';
             fetch('/api/telegram/status')
                 .then(res => res.json())
-                .then(data => { telegramConnected = !!data.connected; updateRemoteToggle(); })
-                .catch(() => { telegramConnected = false; updateRemoteToggle(); });
+                .then(data => { telegramConnected = !!data.connected; updateRemoteToggle(); showPairCode(data); })
+                .catch(() => { telegramConnected = false; updateRemoteToggle(); showPairCode(null); });
         }
 
         // 3-2-1 countdown shown in the "AutoCua helper" popup while the helper
@@ -834,21 +920,21 @@ document.addEventListener('DOMContentLoaded', () => {
         // The live turn's screen: the chat's earlier turns have one too.
         const imgElement = document.querySelector('#screenContainer .stream-image');
         if (imgElement && base64Image) {
-            // A Web use or iOS turn has no screen once its run is over (it is not
+            // A Browser or iOS turn has no screen once its run is over (it is not
             // recorded, run_reply.js): a late frame does not bring it back, also
             // one that lands after Stop showed the reply but before the stop
             // request has answered.
             const live = document.getElementById('liveTurn');
             const input = document.querySelector('.chat-input');
             const reply = document.querySelector('#agentContainer.show-reply');
-            if (live && (live.dataset.bot === 'web' || live.dataset.bot === 'mobile')
+            if (live && (live.dataset.bot === 'browser' || live.dataset.bot === 'mobile')
                     && (reply || (input && !input.classList.contains('agent-active')))) return;
             // ...and its box, if a reopened turn had hidden it (chat_scroll.js).
             if (window.chatScroll) window.chatScroll.setLiveScreen(true);
             // The screen box is only as wide as the frame: its width follows
             // the frame's aspect ratio (--screen-ar on its turn, so the tool
             // box it sits in makes room for it: chat_scroll.css, screen.css).
-            // Not a Web use or iOS run's: its box keeps the shape it opened in
+            // Not a Browser or iOS run's: its box keeps the shape it opened in
             // (chat_input.js), the wide browser window or the phone fits inside
             // it on the stage, centred (run_bot.css), so it never resizes
             // (owner, 2026-10-18).
@@ -856,7 +942,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 const zone = document.getElementById('screenContainer');
                 if (zone && imgElement.naturalHeight) {
                     const turn = zone.closest('.chat-turn') || zone;
-                    if (turn.dataset.bot === 'web' || turn.dataset.bot === 'mobile') return;
+                    if (turn.dataset.bot === 'browser' || turn.dataset.bot === 'mobile') return;
                     const ar = imgElement.naturalWidth / imgElement.naturalHeight;
                     turn.style.setProperty('--screen-ar', String(ar));
                     // A Computer use run's screen: the next one's box opens in its shape (chat_input.js)
@@ -1059,33 +1145,6 @@ document.addEventListener('DOMContentLoaded', () => {
     // Web globe + shell terminal now live in container/screen/globe_shell.js —
     // they swap in over the screenshot while their tool runs. The backend hooks
     // window.webSearchStart/End and window.shellStart/Result/End are defined there.
-
-    // ============================================
-    // TELEGRAM "OCCUPIED" OVERLAY
-    // Shown while a Telegram task runs (instead of minimizing the window).
-    // ============================================
-    const telegramTaskOverlay = document.getElementById('telegramTaskOverlay');
-    // The overlay's orb is the stop orb (chat_input/pc_button.html) — the one
-    // the composer and the setup banner show — so it looks the same everywhere.
-    // That page starts hidden and shows on 'pcbtn:show'; it may still be
-    // loading the first time the overlay opens, so the load handler catches up.
-    const telegramTaskOrb = document.getElementById('telegramTaskOrbFrame');
-    const telegramOrbPost = (msg) => {
-        try { telegramTaskOrb.contentWindow.postMessage(msg, '*'); } catch (e) {}
-    };
-    if (telegramTaskOrb) telegramTaskOrb.addEventListener('load', () => {
-        if (telegramTaskOverlay && telegramTaskOverlay.classList.contains('active')) telegramOrbPost('pcbtn:show');
-    });
-    window.telegramOccupiedShow = () => {
-        document.body.classList.add('tg-occupied');   // fade UI components away
-        if (telegramTaskOverlay) telegramTaskOverlay.classList.add('active');
-        if (telegramTaskOrb) telegramOrbPost('pcbtn:show');
-    };
-    window.telegramOccupiedHide = () => {
-        document.body.classList.remove('tg-occupied');
-        if (telegramTaskOverlay) telegramTaskOverlay.classList.remove('active');
-        if (telegramTaskOrb) telegramOrbPost('pcbtn:hide');
-    };
 
     // (shell terminal moved to container/screen/globe_shell.js — swaps over the screenshot)
 
@@ -2018,7 +2077,7 @@ document.addEventListener('DOMContentLoaded', () => {
         dropOne();
     }
 
-    window.cliMinionStart = (parentTaskId, taskId, query) => {
+    window.cliSubagentStart = (parentTaskId, taskId, query) => {
         console.log('[minion] start', parentTaskId, taskId, query);
         if (!parentTaskId || !taskId) return;
         if (!_minionDropQueue.has(parentTaskId)) {
@@ -2036,7 +2095,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // Stream a line from a running minion's stdout/stderr into its pill body.
     // Reuses the parent-pill word-pagination runner so minion output looks identical
     // to CLI agent output — same word-by-word fade, same per-page hold.
-    window.cliMinionLine = (taskId, line, stream) => {
+    window.cliSubagentLine = (taskId, line, stream) => {
         const pill = _findMinionPill(taskId);
         if (!pill) return;
         const text = line == null ? '' : String(line);
@@ -2068,7 +2127,7 @@ document.addEventListener('DOMContentLoaded', () => {
         _stopWebFiller(taskId);
     };
 
-    window.cliMinionEnd = (taskId, status, summary) => {
+    window.cliSubagentEnd = (taskId, status, summary) => {
         console.log('[minion] end', taskId, status, summary);
         const pill = _findMinionPill(taskId);
         if (!pill) return;

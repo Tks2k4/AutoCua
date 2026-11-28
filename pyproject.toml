@@ -1,12 +1,15 @@
 # `pip install AutoCua` — one wheel per OS/arch holding the AutoCua package
-# and the web agent's Rust extension (AutoCua/web) prebuilt, so no Rust is
-# needed on the user's machine. Built with maturin:
+# and the Rust extension prebuilt, so no Rust is needed on the user's machine:
+# the one crate in AutoCua/ (the browser agent, the Android agent, the coder,
+# the computer-use agent and the iPhone agent), which maturin builds.
+# Built with maturin:
 #
 #   pip install maturin
-#   maturin build --release -o dist  # -> dist/autocua-*.whl
+#   maturin build --release -o dist            # -> dist/autocua-*.whl
 #
-# A checkout keeps working exactly as before (python main.py, the setup
-# scripts, cargo building the web agent on first import).
+# note/pypi-release.md has the per-machine commands. A checkout keeps working
+# exactly as before (python main.py, the setup scripts, cargo building the
+# agents on first import).
 
 [build-system]
 requires = ["maturin>=1.15,<2"]
@@ -14,12 +17,12 @@ build-backend = "maturin"
 
 [project]
 name = "AutoCua"
-version = "0.1.4"
+version = "3.1.0"
 description = "AutoCua: an AI agent that operates your computer, shell, browser and iPhone"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
-license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_LICENSES.txt"]
 authors = [{ name = "Ashish Yadav" }]
 keywords = ["agent", "automation", "computer-use", "browser-agent", "llm", "ios"]
 classifiers = [
@@ -90,27 +93,59 @@ dependencies = [
 ios = ["pymobiledevice3>=10; sys_platform == 'darwin'"]
 
 [project.urls]
-Homepage = "https://github.com/AutoCua/AutoCua"
-Source = "https://github.com/AutoCua/AutoCua"
+Homepage = "https://github.com/ComputerUseAgent/AutoCua"
+Source = "https://github.com/ComputerUseAgent/AutoCua"
 
 [tool.maturin]
-# The crate lives inside the package (AutoCua/web) and is imported as
-# AutoCua.web.agent_native; python-source = "." makes ./AutoCua the package.
-manifest-path = "AutoCua/web/Cargo.toml"
-module-name = "AutoCua.web.agent_native"
+# The one crate lives inside the package (AutoCua/Cargo.toml: the browser
+# agent, the Android agent, the coder, the computer-use agent and the
+# iPhone agent) and is imported as AutoCua.agent_native; python-source = "."
+# makes ./AutoCua the package.
+manifest-path = "AutoCua/Cargo.toml"
+module-name = "AutoCua.agent_native"
 python-source = "."
 exclude = [
     # wheel-only: the crate sources stay in the sdist so it can build, but a
-    # wheel ships the compiled extension — no Cargo.toml beside it means the
+    # wheel ships the compiled extension — no Cargo.toml in it means the
     # loader never tries cargo.
-    { path = "AutoCua/web/**/*.rs", format = "wheel" },
-    { path = "AutoCua/web/*.rs", format = "wheel" },
-    { path = "AutoCua/web/Cargo.toml", format = "wheel" },
-    { path = "AutoCua/web/Cargo.lock", format = "wheel" },
-    { path = "AutoCua/web/build.rs", format = "wheel" },
+    { path = "AutoCua/*.rs", format = "wheel" },
+    { path = "AutoCua/browser/**/*.rs", format = "wheel" },
+    # AutoCua/universal_tool: the tools every OS shares, the web tool in web/
+    # (its web.md and __init__.py ship). AutoCua/web was the browser agent's
+    # folder before the rename, then the web tool's, and a checkout from
+    # before keeps leftover files there, hence the AutoCua/web scratchpad and
+    # HANDOFF lines below.
+    { path = "AutoCua/universal_tool/**/*.rs", format = "wheel" },
+    { path = "AutoCua/android/**/*.rs", format = "wheel" },
+    { path = "AutoCua/coder/**/*.rs", format = "wheel" },
+    { path = "AutoCua/computer/**/*.rs", format = "wheel" },
+    { path = "AutoCua/ios/**/*.rs", format = "wheel" },
+    { path = "AutoCua/mac/**/*.rs", format = "wheel" },
+    { path = "AutoCua/windows/**/*.rs", format = "wheel" },
+    { path = "AutoCua/linux/**/*.rs", format = "wheel" },
+    { path = "AutoCua/vault/**/*.rs", format = "wheel" },
+    { path = "AutoCua/llm_provider/**/*.rs", format = "wheel" },
+    { path = "AutoCua/memory_compression/**/*.rs", format = "wheel" },
+    { path = "AutoCua/agent_conversation/**/*.rs", format = "wheel" },
+    # AutoCua SB's second desktop: Win_CUA.rs is a part of the crate (lib.rs
+    # names it), and Mac_CUA.rs beside it is not used by the app.
+    { path = "AutoCua/CUA_Sandbox/**/*.rs", format = "wheel" },
+    { path = "AutoCua/Cargo.toml", format = "wheel" },
+    { path = "AutoCua/Cargo.lock", format = "wheel" },
     # never shipped
-    "AutoCua/web/target/**",
+    "AutoCua/target/**",
+    "AutoCua/browser/scratchpad/**",
     "AutoCua/web/scratchpad/**",
+    "AutoCua/android/scratchpad/**",
+    "AutoCua/coder/scratchpad/**",
+    # the licence-file generator (AutoCua/utils/third_party_licenses.py): a
+    # maintainer's tool that reads the cargo registry, not part of the app
+    { path = "AutoCua/utils/third_party_licenses.py", format = "wheel" },
+    # rust.py's staging copy of the extension (agent_native.pyd.new), which
+    # only a crash leaves behind — and which .gitignore does not cover; the
+    # second line is for the per-agent ones from before the crates became one
+    "AutoCua/agent_native.*.new",
+    "AutoCua/*/agent_native.*.new",
     "AutoCua/mac/scratchpad/**",
     "AutoCua/windows/scratchpad/**",
     "AutoCua/ios/scratchpad/**",
@@ -121,6 +156,7 @@ exclude = [
     "AutoCua/api_key/**",
     "AutoCua/agent_conversation/*.json",
     "AutoCua/agent_conversation/chat_*/**",
+    "AutoCua/browser/HANDOFF.md",
     "AutoCua/web/HANDOFF.md",
     "AutoCua/Structure.md",
     "AutoCua/**/test.py",

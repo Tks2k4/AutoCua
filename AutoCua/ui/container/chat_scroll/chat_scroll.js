@@ -14,7 +14,7 @@
 //   • A run's video can come after its turn became an earlier one (the next
 //     task was sent while it was being compressed): videoTurn finds its turn
 //     by run id or recording folder, showVideo puts it there (screen.js).
-//   • Each turn knows its mode's bot (data-bot: 'computer', 'web', 'mobile'),
+//   • Each turn knows its mode's bot (data-bot: 'computer', 'browser', 'mobile'),
 //     the one beside its reply (run_reply.css).
 //   • A sub-agent's box opening or closing under the live turn's tools
 //     (sub_agents.js): a view at the chat's end goes along with it (follow).
@@ -211,6 +211,11 @@
         if (t.msgH) turn.style.setProperty('--turn-msg-h', t.msgH);   // until it is measured in place
 
         var msg = div('container-zone user-container');
+        if (t.via) {                      // where it came from ("sent via: Telegram"), as the live box shows it
+            var via = div('user-message-via');
+            via.textContent = t.via;
+            msg.appendChild(via);
+        }
         var text = div('user-message-text');
         text.textContent = t.text || '';
         msg.appendChild(text);
@@ -240,10 +245,12 @@
         }
         return turn;
     }
-    // In the chat: its message box measured for its screen from now on.
+    // In the chat: its message box measured for its screen from now on, with
+    // the chevron that opens a long message (user.js).
     function place(turn) {
         byId('chatPast').appendChild(turn);
         watchMsg(turn.querySelector('.user-container'));
+        if (window.userExpand) window.userExpand.attach(turn.querySelector('.user-container'));
     }
 
     // The frame the live player shows, as a picture, so its copy shows it at
@@ -278,8 +285,10 @@
         if (!replyEl && !vsrc && !isrc) return null;
         var top = live.getBoundingClientRect().top;
         var noScreen = live.classList.contains('no-screen');
+        var viaEl = byId('userMessageVia');
         var turn = buildTurn({
             text: msg.textContent,
+            via: (viaEl && !viaEl.hidden) ? viaEl.textContent : '',
             stage: !!(screen && screen.classList.contains('cu-stage')),
             ar: live.style.getPropertyValue('--screen-ar'),
             image: noScreen ? '' : isrc,
@@ -300,12 +309,12 @@
     // (only iOS chats are saved as 'mobile'), or none (AutoCua's, a chat from
     // before modes were saved).
     function botOf(mode) {
-        return (mode === 'computer' || mode === 'web' || mode === 'mobile') ? mode : '';
+        return (mode === 'computer' || mode === 'browser' || mode === 'mobile') ? mode : '';
     }
 
     // A reopened chat's turns before its last one (its exchanges rows). A
-    // Computer use chat's videos on the stage's background; Web use and iOS
-    // turns keep no screen (not even an older Web use recording).
+    // Computer use chat's videos on the stage's background; Browser and iOS
+    // turns keep no screen (not even an older Browser recording).
     function addPast(rows, mode) {
         var past = byId('chatPast');
         if (!past) return;
@@ -315,7 +324,7 @@
                 text: x.task || '',
                 stage: mode === 'computer',
                 bot: botOf(mode),
-                video: (mode === 'web' || mode === 'mobile') ? '' : (x.video_url || ''),
+                video: (mode === 'browser' || mode === 'mobile') ? '' : (x.video_url || ''),
                 reply: x.done_html || '',
                 ended: (x.status || 'success') !== 'success',
                 rec: x.recording || recOf(x.video_url)
@@ -371,7 +380,7 @@
     }
 
     // The bot beside the live turn's reply: a sent task's (chat_input.js:
-    // 'computer', 'web', 'mobile' for iOS) or a reopened chat's (chat.js, its
+    // 'computer', 'browser', 'mobile' for iOS) or a reopened chat's (chat.js, its
     // saved mode).
     function setLiveBot(bot) {
         var live = byId('liveTurn');

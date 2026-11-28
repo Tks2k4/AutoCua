@@ -12,16 +12,13 @@ from pathlib import Path
 from .service import ControllerService
 from .task_tracker.service import TaskTrackerService
 from .scratchpad.service import ScratchpadService
-from .tool import open_on_windows, ShellService
+from .tool import open_on_windows, open_in_sandbox, ShellService
 from .hotkey.service import HotkeyService
-from .tool.web.service import WebService
+from AutoCua.universal_tool.web import WebService
 from .tool.screenshot import ScreenshotService
-from .tool.plan import PlanService
-from .cli.service import CLIService
 try:
-    from app import debug_log, IS_COMPILED, app_data_dir
+    from app import debug_log, app_data_dir
 except ImportError:
-    IS_COMPILED = False
     def debug_log(message, level="INFO"):
         pass
     def app_data_dir():
@@ -31,8 +28,16 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 
-# Agent types the `sub_agent` tool can start on this platform
-SUB_AGENT_TYPES = ("coder_agent", "browser_agent")
+# Agent types the `sub_agent` tool can start on this platform, each with its
+# number of slots, so at most that many of a type run at once. Every slot has
+# an id of its own, numbered on across the types (slot_ids): coder_agent 1-4,
+# browser_agent 5-8, then the phone, 9. android_agent can start only while the
+# request's Android phone checked out (android_state), and only in Daisy chain
+# mode (daisy_chain): in This PC it is offline and refused.
+SUB_AGENT_SLOTS = {"coder_agent": 4, "browser_agent": 4, "android_agent": 1}
+SUB_AGENT_TYPES = tuple(SUB_AGENT_SLOTS)
+# The phones, after every other slot
+PHONE_AGENTS = ("android_agent",)
 
 
 def _read_new_lines(path: Path, live: dict, key: str) -> list:
@@ -55,54 +60,47 @@ def _read_new_lines(path: Path, live: dict, key: str) -> list:
     return [line.strip() for line in lines if line.strip()]
 
 
+# A coder child's stdout line meant for the app, not its terminal box (see
+# _handle_coder_marker).
+CODER_UI_MARKER = "__CODER_UI_EVENT__:"
+
+
 class ControllerView:
-    def __init__(self, provider: str = None, model: str = None, cli_mode: bool = False, session_id: str = None, web_callback=None, shell_callback=None, cli_callback=None, api_key: str = None, stop_event=None, external_terminal: bool = False, minion_mode: bool = False, cli_report_usage: bool = False, cli_request_no: int = None, cli_history_file=None):
+    def __init__(self, provider: str = None, model: str = None, web_callback=None, shell_callback=None, cli_callback=None, api_key: str = None, stop_event=None, external_terminal: bool = False, cli_report_usage: bool = False, cli_request_no: int = None, cli_history_file=None):
         """Initialize the Controller View - central router for all actions
 
         Args:
             provider: LLM provider name for web search
             model: LLM model name for web search
-            cli_mode: If True, uses cli_todo folder for parallel isolation
-            session_id: Optional unique session ID for isolated folders (cli_mode only)
             web_callback: Optional callback for web search status (start/end)
             shell_callback: Optional callback for shell execution status (start/result/end)
             cli_callback: Optional callback for CLI agent streaming (await_start/task_start/task_line/task_end/await_end)
             api_key: Optional runtime API key for LLM providers (passed to CLI agent)
             stop_event: Optional threading.Event for stopping actions mid-execution
             external_terminal: If True, dispatched CLI sub-agents are launched in their own visible cmd console (CREATE_NEW_CONSOLE) instead of having their stdout/stderr piped back. Used by main.py headless mode so the user can watch sub-agent progress live.
-            minion_mode: If True, this ControllerView belongs to a minion sub-agent run.
-                The scratchpad redirects to scratchpad/cli_minion/{session_id}/ so
-                the parent CLI agent's cli_milestone/ stays untouched.
             cli_report_usage: If True, dispatched CLI agents get `--report-usage`:
-                the coder emits its per-LLM-call token usage as marker events so the
-                frontend memory bar can track it. Only the Shell-use path (frontend
-                run_shell_task) sets this — main-agent dispatches and minions never
-                do, so their coders emit nothing and the gauge stays theirs.
+                the coder sends each call's token usage up its stdout, for the
+                frontend memory bar. Only the Shell-use path (frontend
+                run_shell_task) sets this; main-agent dispatches never do.
             cli_request_no: Which request of the ongoing Shell-use conversation the
-                dispatched task is (passed to the coder as --request-no; injected
-                into its context as <user_request=N>). None = omit (request 1).
+                dispatched task is (passed to the coder as --request-no, its
+                <user_request=N>). None = omit (request 1).
             cli_history_file: Path to the Shell-use conversation-history file.
                 When set, dispatched CLI agents get `--history <path>`: the coder
-                seeds its context from it and rewrites it after every step — how a
-                shell CHAT keeps one conversation across runs. Only the Shell-use
+                seeds from it and rewrites it after every step. Only the Shell-use
                 path (frontend run_shell_task) passes this; main-agent dispatches
-                and minions never do, so their behavior is unchanged.
+                never do.
         """
-        self.cli_mode = cli_mode
-        self.session_id = session_id
         self.api_key = api_key
         self.stop_event = stop_event
         self.external_terminal = external_terminal
-        self.minion_mode = minion_mode
         self.cli_report_usage = cli_report_usage
         self.cli_request_no = cli_request_no
         self.cli_history_file = cli_history_file
         self.controller_service = ControllerService(stop_event=stop_event)
-        self.task_tracker = TaskTrackerService(cli_mode=cli_mode, session_id=session_id)
-        self.plan_service = PlanService(cli_mode=cli_mode, session_id=session_id)
-        self.scratchpad_service = ScratchpadService(cli_mode=cli_mode, session_id=session_id, minion_mode=minion_mode)
+        self.task_tracker = TaskTrackerService()
+        self.scratchpad_service = ScratchpadService()
         self.hotkey_service = HotkeyService(stop_event=stop_event)
-        self.cli_service = CLIService(session_id=session_id) if cli_mode else None
         self.screenshot_service = ScreenshotService(self.controller_service)
         self.shell_service = ShellService()
         self.provider = provider
@@ -119,21 +117,60 @@ class ControllerView:
         self._cli_await_active = False  # Whether an await_start has been emitted but not yet matched by await_end
 
         # Sub-agent registry: one row per sub-agent the main agent started, shown to
-        # it every step as <sub_agents> and never written to the scratchpad. Ids count
-        # up through the whole chat: the main driver seeds sub_agent_last_id on resume.
-        self._sub_agents = []         # [{"id": int, "agent": str, "task": str, "status": str}]
+        # it every step as <sub_agents> and never written to the scratchpad. A row
+        # holds its slot (its id in slot_ids, the one the main agent sees)
+        # from its start until its report is handed over (take_sub_agent_reports).
+        # "id" is a hidden number that counts up through the whole chat (the main
+        # driver seeds sub_agent_last_id on resume): slot ids are reused, so the
+        # run's box in the chat and the lists below are keyed by it.
+        self._sub_agents = []         # [{"id": int, "agent": str, "slot": int, "task": str, "status": str,
+                                      #   "reported": bool, "seen": bool}]
         self.sub_agent_last_id = 0
         self._browser_tasks = []      # Browser agents at work: [{"id": int, "task": str, "run": dict}]
-        self._sub_ended = set()       # Browser ids whose box in the chat got its sub_end (sent once)
+        self._android_tasks = []      # android_agent runs at work: [{"id": int, "task": str, "run": dict}]
+        self._sub_ended = set()       # Browser / Android ids whose box in the chat got its sub_end (sent once)
+        self.android = None           # The request's AndroidLink (universal_tool/android_agent), set by the main driver
+        self._phones_online = []      # The phones in the order they came online: their ids (slot_ids)
+        self.daisy_chain = False      # Daisy chain mode: the phone sub-agent is reachable; set by the main driver (off = This PC)
         self.speed = None             # The main agent's speed, so a browser agent runs the same way
         self.scan_on = True           # The `scan` tool's switch; the main driver reads it each step
+        self._control = 'full'        # AutoCua SB or your own screen: the main driver sets `control`
 
-        # Minion tracking — parallel to CLI agent but with implicit-blocking semantics:
-        # the action loop dispatches all minions, then blocks at the end until every
-        # spawned minion has written its result. Reuses _cli_agent_lock for thread safety.
-        self._minion_tasks = []       # Active: [{"query": str, "subprocess": Popen, "result_file": Path, "session_id": str}]
-        self._minion_completed = []   # Done: [{"query": str, "session_id": str, "summary": str, "status": str}]
-    
+    @property
+    def control(self):
+        """Where the agent works: 'sandbox' (AutoCua SB, a desktop of its own,
+        CUA_Sandbox/windows/service.py) or 'full' (the user's own screen). The
+        main driver sets it. In AutoCua SB each screen tool does its work
+        there, by the sandbox branch in the tool itself (typewrite, hotkey,
+        open_app so far), and the user's keys and buttons are never touched,
+        on Stop either."""
+        return self._control
+
+    @control.setter
+    def control(self, value):
+        self._control = 'sandbox' if value == 'sandbox' else 'full'
+        self.controller_service.sandbox = self.hotkey_service.sandbox = self._control == 'sandbox'
+
+    def _not_in_sandbox(self, action_item):
+        """AutoCua SB: the refusal for a tool that does not work on the
+        agent's own desktop yet, or None for one that does. Such a tool never
+        falls back to the user's screen, mouse or keys. The programs the
+        shell starts open on the user's screen (seen: `Start-Process charmap`
+        from an AutoCua SB run opened Character Map there), and so do the
+        coder's shell and the browser agent's browser."""
+        kind = action_item.get("type")
+        if kind in ("left_click", "right_click", "input", "scroll", "screenshot"):
+            message = f"{kind} does not work in AutoCua SB yet. open_app, typewrite and hotkey work there so far."
+        elif kind == "shell":
+            message = ("shell does not work in AutoCua SB yet: the programs it starts would open on the user's "
+                       "own screen. Use open_app to open an app.")
+        elif kind == "sub_agent" and action_item.get("agent_type", "coder_agent") in ("coder_agent", "browser_agent"):
+            message = (f"The {action_item.get('agent_type', 'coder_agent')} sub-agent does not work in AutoCua SB "
+                       "yet: it would work on the user's own screen.")
+        else:
+            return None
+        return {"status": "error", "action": kind, "message": message}
+
     def _web_loading_animation(self):
         """Display animated loading indicator for web search.
 
@@ -141,8 +178,6 @@ class ControllerView:
         carriage-return overwrite trick only works in a real terminal; in a pipe
         all the partial writes accumulate and stream into the parent's reader as
         ugly text like "🌐 Web 🌐 Web. 🌐 Web..." which then floods the pill.
-        In pipe mode the UI gets a clean web-loading visual via the
-        web_loading_start/end events emitted from the web action handler.
         """
         if not sys.stdout.isatty():
             return
@@ -155,63 +190,19 @@ class ControllerView:
             time.sleep(0.5)
     
     def _safe_cli_emit(self, event_type: str, *args):
-        """Invoke self.cli_callback safely; never let a callback exception bubble up.
-
-        Subprocess fallback: when there's no direct callback (CLI agent running as
-        a piped subprocess of the main agent in app.py UI mode) and stdout is NOT
-        a TTY, emit the event as a tagged JSON marker on stdout. The main agent's
-        reader thread picks the marker up and re-emits it through ITS callback so
-        UI events from the CLI subprocess (like minion lifecycle) reach the pill.
-        Skipped in cli.py terminal mode (stdout is a TTY) — keeps the user's
-        terminal output clean of internal protocol lines.
-        """
+        """Invoke self.cli_callback safely; never let a callback exception bubble up."""
         if self.cli_callback:
             try:
                 self.cli_callback(event_type, *args)
             except Exception as e:
                 logger.error(f"cli_callback({event_type}) failed: {e}")
             return
-        if self.cli_mode and not sys.stdout.isatty():
-            try:
-                payload = json.dumps({"event": event_type, "args": list(args)}, ensure_ascii=False)
-                sys.stdout.write(f"__MINION_UI_EVENT__:{payload}\n")
-                sys.stdout.flush()
-            except Exception:
-                pass
-
-    def _emit_todo_update(self):
-        """Push the coder's current todo list to the UI so its banner checklist
-        updates live as items are added/marked.
-
-        Guarded by cli_mode: only a CLI/coder subprocess emits this. In that
-        process cli_callback is None, so _safe_cli_emit writes a
-        __MINION_UI_EVENT__ marker on stdout; the parent's _read_cli_stream
-        intercepts it in _handle_minion_marker and re-emits it as a proper
-        `todo_update` event tagged with the coder's task_id. The main agent
-        (cli_mode=False) never emits — its todo isn't a coder card."""
-        if not self.cli_mode:
-            return
-        try:
-            todo_file = getattr(self.task_tracker, "todo_file", None)
-            if not todo_file or not os.path.exists(todo_file):
-                return
-            with open(todo_file, "r", encoding="utf-8") as f:
-                todo_text = f.read()
-            self._safe_cli_emit("todo_update", todo_text)
-        except Exception as e:
-            logger.error(f"_emit_todo_update failed: {e}")
 
     def _read_cli_stream(self, pipe, task_id: str, stream: str):
         """Reader thread: forwards each line from a subprocess pipe to the frontend.
 
         Loops until the pipe closes (subprocess exit). Each line emits a 'task_line'
         event tagged with task_id and stream ("out" or "err").
-
-        Marker lines (`__MINION_UI_EVENT__:<json>`) are intercepted: they're internal
-        protocol from a piped CLI subprocess forwarding minion lifecycle. Re-emit
-        them as proper `minion_start` / `minion_end` events through this controller's
-        own callback (which has the bridge to the frontend). Marker lines never
-        leak into the parent pill's streaming output.
         """
         if pipe is None:
             return
@@ -225,8 +216,8 @@ class ControllerView:
                     line = str(raw)
                 if line == "" and stream == "err":
                     continue
-                if line.startswith("__MINION_UI_EVENT__:"):
-                    self._handle_minion_marker(line, parent_task_id=task_id)
+                if line.startswith(CODER_UI_MARKER):
+                    self._handle_coder_marker(line, task_id)
                     continue
                 self._safe_cli_emit("task_line", task_id, line, stream)
         except Exception as e:
@@ -237,59 +228,34 @@ class ControllerView:
             except Exception:
                 pass
 
-    def _handle_minion_marker(self, line: str, parent_task_id: str):
-        """Parse a `__MINION_UI_EVENT__:<json>` marker line emitted by a piped CLI
-        subprocess and re-emit it through this controller's own callback as a
-        proper `minion_start` / `minion_end` event.
-
-        `parent_task_id` is the spawning CLI subprocess's task_id (the result-file
-        stem from the coder_agent dispatch) — used so the frontend can attach the
-        new minion pill below the correct parent pill.
-        """
+    def _handle_coder_marker(self, line: str, task_id: str):
+        """A marker line from a piped coder (AutoCua/coder/__main__.py), taken off
+        its output and passed on: `token_usage` to Shell use's memory bar,
+        `todo_update` to the coder card's checklist (tagged with its task_id),
+        and the coder's subagents as the card's subagent bots (subagent_start
+        under this task_id, subagent_line, subagent_end)."""
         try:
-            payload = json.loads(line[len("__MINION_UI_EVENT__:"):].strip())
+            payload = json.loads(line[len(CODER_UI_MARKER):])
         except Exception as e:
-            logger.error(f"Failed to parse minion marker: {e} | line={line!r}")
+            logger.error(f"Bad coder marker: {e} | line={line[:200]!r}")
             return
-        inner_event = payload.get("event")
-        inner_args = payload.get("args", [])
-        if inner_event == "task_start":
-            minion_task_id = inner_args[0] if len(inner_args) > 0 else ""
-            minion_desc = inner_args[1] if len(inner_args) > 1 else ""
-            # Strip the "[minion] " prefix the dispatch tags onto descriptions —
-            # the UI shows the raw query, not our internal label.
-            if isinstance(minion_desc, str) and minion_desc.startswith("[minion] "):
-                minion_desc = minion_desc[len("[minion] "):]
-            self._safe_cli_emit("minion_start", parent_task_id, minion_task_id, minion_desc)
-        elif inner_event == "task_end":
-            minion_task_id = inner_args[0] if len(inner_args) > 0 else ""
-            status = inner_args[1] if len(inner_args) > 1 else "complete"
-            summary = inner_args[2] if len(inner_args) > 2 else ""
-            self._safe_cli_emit("minion_end", minion_task_id, status, summary)
-        elif inner_event == "task_line":
-            # Minion's stdout/stderr lines — stream into the minion pill body so
-            # the user sees live progress (mirrors how parent CLI pills stream).
-            minion_task_id = inner_args[0] if len(inner_args) > 0 else ""
-            line_text = inner_args[1] if len(inner_args) > 1 else ""
-            line_stream = inner_args[2] if len(inner_args) > 2 else "out"
-            self._safe_cli_emit("minion_line", minion_task_id, line_text, line_stream)
-        elif inner_event == "todo_update":
-            # Coder's todo list changed inside the piped CLI subprocess. Re-emit
-            # tagged with the coder's parent_task_id so the UI routes it to the
-            # right card's checklist.
-            todo_text = inner_args[0] if len(inner_args) > 0 else ""
-            self._safe_cli_emit("todo_update", parent_task_id, todo_text)
-        elif inner_event == "web_loading_start":
-            # Web tool started inside the piped CLI subprocess — flip the parent
-            # CLI pill into web-loading visual state. parent_task_id IS the pill.
-            self._safe_cli_emit("pill_web_loading_start", parent_task_id)
-        elif inner_event == "web_loading_end":
-            self._safe_cli_emit("pill_web_loading_end", parent_task_id)
-        elif inner_event == "token_usage":
-            # Shell-use coder's per-LLM-call token usage — re-emit upward so the
-            # frontend's memory bar rides the exact same pipe Computer use drives.
-            # Only a --report-usage (top-level Shell-use) coder emits these.
-            self._safe_cli_emit("token_usage", inner_args[0] if inner_args else {})
+        args = payload.get("args") or []
+        event = payload.get("event")
+        if event == "token_usage":
+            self._safe_cli_emit("token_usage", args[0] if args else {})
+        elif event == "todo_update":
+            self._safe_cli_emit("todo_update", task_id, args[0] if args else "")
+        # The coder's subagents, as the card's subagent bots: start (under
+        # this coder's task_id), each output line, end.
+        elif event == "subagent_start":
+            self._safe_cli_emit("subagent_start", task_id, args[0] if args else "",
+                                args[1] if len(args) > 1 else "")
+        elif event == "subagent_line":
+            self._safe_cli_emit("subagent_line", args[0] if args else "",
+                                args[1] if len(args) > 1 else "", args[2] if len(args) > 2 else "out")
+        elif event == "subagent_end":
+            self._safe_cli_emit("subagent_end", args[0] if args else "",
+                                args[1] if len(args) > 1 else "complete", args[2] if len(args) > 2 else "")
 
     def _cli_agent_complete_callback(self, result: dict, result_file: Path):
         """Callback when CLI agent finishes execution"""
@@ -308,26 +274,6 @@ class ControllerView:
         self._safe_cli_emit("task_end", task_id, result.get("status", "complete"), result.get("summary", ""))
         self._end_await_if_idle()
 
-    def _minion_complete_callback(self, result: dict, result_file: Path, query: str, session_id: str):
-        """Callback when a minion subprocess writes its result file.
-
-        Minion summaries do NOT auto-append to the parent's scratchpad —
-        the structured exit summary is the entire deliverable and surfaces directly as a
-        <minion_completed> tool response on the parent's next iteration.
-        """
-        task_id = result_file.stem
-        with self._cli_agent_lock:
-            self._minion_tasks = [t for t in self._minion_tasks if t["result_file"] != result_file]
-            self._minion_completed.append({
-                "query": query,
-                "session_id": session_id,
-                "summary": result.get("summary", ""),
-                "status": result.get("status", "complete"),
-            })
-            logger.info(f"Minion completed (session {session_id}): {result.get('status', 'complete')}")
-
-        self._safe_cli_emit("task_end", task_id, result.get("status", "complete"), result.get("summary", ""))
-    
     def _end_await_if_idle(self):
         """Close the streaming UI once no coder is left to show. A hold that ends
         early (another sub-agent finished first) leaves it open, so the coder
@@ -339,21 +285,23 @@ class ControllerView:
         self._safe_cli_emit("await_end")
 
     def _report_sub_agent(self, agent_id, agent: str, task: str, summary: str, status: str):
-        """A sub-agent is done: queue its report for the main agent and flip its
-        row in <sub_agents>. Call with _cli_agent_lock held."""
+        """A sub-agent is done: queue its report for the main agent, under the
+        slot id it knows, and flip its row. The slot stays held until the report
+        is handed over. Call with _cli_agent_lock held."""
+        row = next((r for r in self._sub_agents if r["id"] == agent_id), None)
         self._cli_completed.append({
-            "id": agent_id,
+            "id": row["slot"] if row else agent_id,
             "agent": agent,
             "task": task,
             "summary": summary,
             "status": status
         })
-        for row in self._sub_agents:
-            if row["id"] == agent_id:
-                row["status"] = status
+        if row is not None:
+            row["status"] = status
+            row["reported"] = True
 
     def _end_sub_box(self, agent_id: int, status: str):
-        """Close a browser sub-agent's box in the chat, once: Stop and the
+        """Close a browser / Android sub-agent's box in the chat, once: Stop and the
         run's watcher can both get here."""
         with self._cli_agent_lock:
             if agent_id in self._sub_ended:
@@ -362,9 +310,9 @@ class ControllerView:
         self._safe_cli_emit("sub_end", agent_id, status)
 
     def _relay_sub_agent(self, agent_id: int, live: dict):
-        """One pass of a browser run's live view to its box in the chat: the
+        """One pass of a browser / Android run's live view to its box in the chat: the
         tool-flow events and the newest screen its child wrote to the run's
-        folder (events.jsonl and frame.jpg, see browser_agent_child.py), and
+        folder (events.jsonl and frame.jpg, see universal_tool/browser_agent_child), and
         the new lines of its notes. Any read may fail: stop() and outcome()
         delete folders from other threads."""
         if self.cli_callback is None or agent_id in self._sub_ended:
@@ -400,7 +348,7 @@ class ControllerView:
     def _watch_browser_agent(self, agent_id: int, run: dict):
         """Watcher thread: shows one browser agent live in its box in the chat,
         about three times a second, then reports it"""
-        from .tool import browser_agent
+        from AutoCua.universal_tool.browser_agent import service as browser_agent
         live = {"dir": run["result_file"].parent, "since": 0,
                 "notes": browser_agent._WEB_SCRATCHPAD / run["session_id"] / "milestone" / "milestone.md"}
         while True:
@@ -425,12 +373,98 @@ class ControllerView:
             self._report_sub_agent(agent_id, "browser_agent", task["task"], summary, status)
             logger.info(f"Browser Agent {agent_id} finished: {status}")
 
-    def _register_sub_agent(self, agent: str, task: str) -> int:
-        """Add a started sub-agent to the registry and return its id"""
+    def _watch_android_agent(self, agent_id: int, run: dict):
+        """Watcher thread: shows one android_agent run live in its box in the
+        chat, about three times a second, then reports it. A phone that goes
+        away mid-run ends the run at once."""
+        from AutoCua.universal_tool.android_agent import service as android_agent
+        # Its notes are the Android agent's one shared scratchpad, wiped when
+        # the child starts: a file older than this run is an earlier run's
+        live = {"dir": run["result_file"].parent, "since": run["started"],
+                "notes": android_agent._ANDROID_SCRATCHPAD / "milestone" / "milestone.md"}
+        while True:
+            # Stop reaches the phone at once, not only when the run unwinds
+            # (the main agent may be parked in a model call for a while).
+            if self.stop_event and self.stop_event.is_set() and not run.get("stopped"):
+                android_agent.stop(run)
+            self._relay_sub_agent(agent_id, live)
+            outcome = android_agent.outcome(run, phone_online=(self.android_state() == "online"))
+            if outcome is not None:
+                break
+            time.sleep(0.3)
+        # The child is gone: the last of what it wrote (outcome() keeps the notes)
+        self._relay_sub_agent(agent_id, live)
+        summary, status = outcome
+        # Its box closes however the run ended, also when Stop or the end of
+        # the request already cleared the list below
+        self._end_sub_box(agent_id, status)
+        with self._cli_agent_lock:
+            task = next((t for t in self._android_tasks if t["id"] == agent_id), None)
+            if task is None:
+                return   # the run was stopped and its list cleared: nobody is left to tell
+            self._android_tasks = [t for t in self._android_tasks if t["id"] != agent_id]
+            self._report_sub_agent(agent_id, "android_agent", task["task"], summary, status)
+            logger.info(f"Android Agent {agent_id} finished: {status}")
+
+    def android_state(self) -> str:
+        """android_agent's line in <sub_agents>: online, checking or offline."""
+        try:
+            return self.android.state() if self.android is not None else "offline"
+        except Exception:
+            return "offline"
+
+    def release_android(self):
+        """End of the main agent's request: android_agent runs stop and the
+        phone check is let go."""
+        with self._cli_agent_lock:
+            android_runs = [t["run"] for t in self._android_tasks]
+            self._android_tasks.clear()
+        link, self.android = self.android, None
+        if android_runs:
+            from AutoCua.universal_tool.android_agent import service as android_agent
+            for run in android_runs:
+                android_agent.stop(run)
+        if link is not None:
+            link.release()
+
+    def slot_ids(self) -> dict:
+        """Every sub-agent type's slot ids, in id order. They are numbered on
+        across the types: coder_agent 1-4, browser_agent 5-8, then the
+        phone, 9."""
+        for agent in PHONE_AGENTS:
+            if self.android_state() == "online" and agent not in self._phones_online:
+                self._phones_online.append(agent)
+        phones = self._phones_online + [a for a in PHONE_AGENTS if a not in self._phones_online]
+        ids, first = {}, 1
+        for agent in [a for a in SUB_AGENT_TYPES if a not in PHONE_AGENTS] + phones:
+            ids[agent] = list(range(first, first + SUB_AGENT_SLOTS[agent]))
+            first += SUB_AGENT_SLOTS[agent]
+        return ids
+
+    def _free_slot(self, agent: str):
+        """The lowest id of `agent` no row holds, or None when all are busy.
+        Asked BEFORE a sub-agent starts, so a busy type starts nothing."""
+        ids = self.slot_ids().get(agent, [])
+        with self._cli_agent_lock:
+            held = {r["slot"] for r in self._sub_agents if r["agent"] == agent and not r["seen"]}
+        return next((n for n in ids if n not in held), None)
+
+    def _slots_busy(self, agent: str) -> dict:
+        """The sub_agent answer when every slot of `agent` is busy: nothing started."""
+        ids = self.slot_ids().get(agent) or [0]
+        message = (f"Not started: all {len(ids)} {agent} slots (ids {ids[0]}-{ids[-1]}) are busy. "
+                   f"Wait for one of them to finish (agent_wait), then start this one." if len(ids) > 1 else
+                   f"Not started: {agent} id {ids[0]} is busy. Wait for it to finish (agent_wait), "
+                   f"then start this one.")
+        return {"status": "error", "action": "tool", "tool": "sub_agent", "agent_type": agent,
+                "message": message}
+
+    def _register_sub_agent(self, agent: str, task: str, slot: int) -> int:
+        """Add a started sub-agent to the registry in `slot` and return its hidden id"""
         with self._cli_agent_lock:
             self.sub_agent_last_id += 1
-            self._sub_agents.append({"id": self.sub_agent_last_id, "agent": agent,
-                                     "task": task, "status": "pending"})
+            self._sub_agents.append({"id": self.sub_agent_last_id, "agent": agent, "slot": slot,
+                                     "task": task, "status": "pending", "reported": False, "seen": False})
             return self.sub_agent_last_id
 
     def get_sub_agents(self) -> list:
@@ -439,26 +473,16 @@ class ControllerView:
             return [dict(row) for row in self._sub_agents]
 
     def take_sub_agent_reports(self) -> list:
-        """Hand over the finished reports the main agent has not seen yet, and forget them"""
+        """Hand over the finished reports the main agent has not seen yet, and
+        forget them. Their slots are free from now on."""
         with self._cli_agent_lock:
             reports = list(self._cli_completed)
             self._cli_completed.clear()
+            for row in self._sub_agents:
+                if row.get("reported"):
+                    row["seen"] = True
             return reports
 
-    def get_cli_agent_status(self) -> dict:
-        """Get current CLI agent status for main agent to check"""
-        with self._cli_agent_lock:
-            return {
-                "pending": len(self._cli_tasks) > 0,
-                "pending_count": len(self._cli_tasks),
-                "completed": list(self._cli_completed)
-            }
-    
-    def clear_cli_agent_results(self):
-        """Clear all CLI agent results after main agent has consumed them"""
-        with self._cli_agent_lock:
-            self._cli_completed.clear()
-    
     def stop_cli_agent(self):
         """Terminate all CLI agent subprocesses if running"""
         terminated_ids = []
@@ -476,9 +500,16 @@ class ControllerView:
                     terminated_ids.append(rf.stem)
             self._cli_tasks.clear()
             self._cli_completed.clear()
-            box_ids = [t["id"] for t in self._browser_tasks]
+            # Every slot is free again: the runs go down below
+            for row in self._sub_agents:
+                if row["status"] == "pending":
+                    row["status"] = "stopped"
+                row["seen"] = True
+            box_ids = [t["id"] for t in self._browser_tasks + self._android_tasks]
             browser_runs = [t["run"] for t in self._browser_tasks]
             self._browser_tasks.clear()
+            android_runs = [t["run"] for t in self._android_tasks]
+            self._android_tasks.clear()
 
         # Their boxes in the chat close at once: a child can take seconds to stop
         for agent_id in box_ids:
@@ -486,9 +517,14 @@ class ControllerView:
 
         # Browser agents go down with the run; the browser itself stays up
         if browser_runs:
-            from .tool import browser_agent
+            from AutoCua.universal_tool.browser_agent import service as browser_agent
             for run in browser_runs:
                 browser_agent.stop(run)
+        # So do android_agent runs (their helper goes with the child)
+        if android_runs:
+            from AutoCua.universal_tool.android_agent import service as android_agent
+            for run in android_runs:
+                android_agent.stop(run)
 
         # Notify frontend that any pills for these tasks are done (stopped)
         for task_id in terminated_ids:
@@ -501,9 +537,7 @@ class ControllerView:
         """
         Route actions to appropriate service based on action type
         
-        Supports two formats:
-        - New flat format (main agent): [{"type": "click", "id": 8}, {"type": "wait", "value": "2"}, ...]
-        - Old nested format (CLI agent): [{"shell": {"command": "..."}}, {"click": 8}, ...]
+        Format: [{"type": "click", "id": 8}, {"type": "wait", "value": "2"}, ...]
         
         Args:
             action_data (list): The action list from LLM response
@@ -526,27 +560,20 @@ class ControllerView:
                                     "message": skip_reason})
                     continue
                 
-                # Detect format: new flat format has "type" key, old nested format doesn't
-                if "type" in action_item:
-                    # New flat format: {"type": "action_type", "id": ..., "value": ..., "text": ..., etc.}
-                    action_type = action_item.get("type")
-                else:
-                    # Old nested format: {"action_key": action_value}
-                    # Extract the action key and route to legacy handler
-                    result = self._route_legacy_action(action_item)
-                    if result:
-                        results.append(result)
-                        if result.get("status") == "stopped":
-                            self.controller_service.release_all_inputs()
-                            return result
-                        if result.get("status") == "error":
-                            return result
-                    continue
+                action_type = action_item.get("type")
                 
                 if not action_type:
                     logger.warning(f"Action item missing 'type' field: {action_item}")
                     continue
-                
+
+                # AutoCua SB: a tool that does not work on the agent's own
+                # desktop yet says so. The ones that do (typewrite, hotkey,
+                # open_app) have their sandbox branch where the tool is.
+                if self._control == 'sandbox':
+                    refused = self._not_in_sandbox(action_item)
+                    if refused:
+                        return refused
+
                 if action_type == "left_click":
                     element_id = action_item.get("id")
                     clicks = action_item.get("clicks", 1)
@@ -633,6 +660,14 @@ class ControllerView:
                     app_name = action_item.get("value")
                     logger.info(f"Opening application: {app_name}")
 
+                    if self._control == 'sandbox':
+                        # AutoCua SB: the same app, opened on the agent's own desktop
+                        result = open_in_sandbox(app_name or "")
+                        results.append(result)
+                        if result.get("status") == "error":
+                            return result
+                        continue
+
                     mode = open_on_windows(app_name)
 
                     if mode == "focused":
@@ -699,9 +734,6 @@ class ControllerView:
 
                     if self.web_callback:
                         self.web_callback("start")
-                    # In CLI subprocess (no web_callback), this fires the marker bridge
-                    # so the parent CLI pill flips into web-loading visual on the frontend.
-                    self._safe_cli_emit("web_loading_start")
 
                     self._stop_loading = False
                     loading_thread = threading.Thread(target=self._web_loading_animation)
@@ -725,7 +757,6 @@ class ControllerView:
                             self.web_callback("end")
                             # Wait for CSS fade-out to complete before next action
                             time.sleep(0.7)
-                        self._safe_cli_emit("web_loading_end")
 
                     # WebService reports a failed search inside its text
                     failed = str(web_result).startswith("{\ntool: web,\nstatus: error,")
@@ -739,26 +770,50 @@ class ControllerView:
                     results.append(result)
 
                 elif action_type == "agent_wait":
-                    # AWAIT MODE: hold the pipeline for ONE sub-agent, by id. The hold
-                    # also ends when another sub-agent finishes first, so a report is
-                    # never kept back; the main agent then holds again if it needs to.
+                    # AWAIT MODE: hold the pipeline for ONE sub-agent, by its slot. The
+                    # hold also ends when another sub-agent finishes first, so a report
+                    # is never kept back; the main agent then holds again if it needs to.
                     agent_type = action_item.get("agent_type", "coder_agent")
-                    agent_id = action_item.get("agent_id", 0)
+                    try:
+                        agent_id = int(action_item.get("agent_id", 0))
+                    except (TypeError, ValueError):
+                        agent_id = 0
                     reason = action_item.get("value", "")
                     logger.info(f"Agent wait triggered for {agent_type} {agent_id}: {reason}")
 
-                    rows = self.get_sub_agents()
-                    row = next((r for r in rows if r["id"] == agent_id and r["agent"] == agent_type), None)
-                    if row is None:
-                        started = ", ".join(f'{r["agent"]} id {r["id"]}' for r in rows) or "none"
+                    ids = self.slot_ids()
+                    # The run in that slot now, until its report is handed over
+                    row = next((r for r in self.get_sub_agents() if r["agent"] == agent_type
+                                and r["slot"] == agent_id and not r["seen"]), None)
+                    if agent_id not in ids.get(agent_type, []):
+                        own = ids.get(agent_type)
+                        if not own:
+                            message = f"Unknown agent_type '{agent_type}'. Use one of: {', '.join(SUB_AGENT_TYPES)}."
+                        else:
+                            message = (f"{agent_type} has ids {own[0]}-{own[-1]}." if len(own) > 1 else
+                                       f"{agent_type} has id {own[0]}.")
+                            other = next((t for t, n in ids.items() if agent_id in n), None)
+                            if other:
+                                message += f" Id {agent_id} is {other}."
                         results.append({
                             "status": "error",
                             "action": "tool",
                             "tool": "agent_wait",
-                            "message": f"No {agent_type} with id {agent_id}. Sub-agents started: {started}."
+                            "message": message
                         })
                         skip_reason = "Not run: the agent_wait before it failed, so nothing was held for."
+                    elif row is None:
+                        results.append({
+                            "status": "success",
+                            "action": "agent_wait",
+                            "agent_type": agent_type,
+                            "agent_id": agent_id,
+                            "reason": reason,
+                            "completed": [],
+                            "message": f"No {agent_type} run holds id {agent_id}: nothing to wait for."
+                        })
                     else:
+                        run_key = row["id"]   # the hidden id of the run in that slot
                         # Notify frontend only if a coder is in flight (its card lives in
                         # the streaming UI), so any other hold doesn't flash it.
                         if row["status"] == "pending" and agent_type == "coder_agent" and not self._cli_await_active:
@@ -772,7 +827,7 @@ class ControllerView:
                                 self.controller_service.release_all_inputs()
                                 return {"status": "stopped", "action": "stop", "message": "Stopped by user"}
                             with self._cli_agent_lock:
-                                still_running = any(r["id"] == agent_id and r["status"] == "pending"
+                                still_running = any(r["id"] == run_key and r["status"] == "pending"
                                                     for r in self._sub_agents)
                                 if not still_running or len(self._cli_completed) > 0:
                                     break
@@ -815,23 +870,30 @@ class ControllerView:
                     })
 
                 elif action_type == "sub_agent" and action_item.get("agent_type") == "browser_agent":
-                    # DISPATCH MODE: start a browser agent
+                    # DISPATCH MODE: start a browser agent in the first free slot
+                    # (each one works in a tab of its own, universal_tool/browser_agent_child)
                     task_description = action_item.get("value", "")
-                    logger.info(f"Starting Browser Agent for task: {task_description}")
-                    from .tool import browser_agent
-                    try:
-                        run = browser_agent.start(task_description, self.provider, self.model,
-                                                  api_key=self.api_key, speed=self.speed)
-                    except browser_agent.BrowserAgentError as e:
-                        results.append({
-                            "status": "error",
-                            "action": "tool",
-                            "tool": "sub_agent",
-                            "agent_type": "browser_agent",
-                            "message": str(e)
-                        })
+                    slot = self._free_slot("browser_agent")
+                    from AutoCua.universal_tool.browser_agent import service as browser_agent
+                    run = None
+                    if slot is None:
+                        results.append(self._slots_busy("browser_agent"))
                     else:
-                        agent_id = self._register_sub_agent("browser_agent", task_description)
+                        logger.info(f"Starting Browser Agent {slot} for task: {task_description}")
+                        try:
+                            run = browser_agent.start(task_description, self.provider, self.model,
+                                                      api_key=self.api_key, speed=self.speed,
+                                                      stop_event=self.stop_event)
+                        except browser_agent.BrowserAgentError as e:
+                            results.append({
+                                "status": "error",
+                                "action": "tool",
+                                "tool": "sub_agent",
+                                "agent_type": "browser_agent",
+                                "message": str(e)
+                            })
+                    if run is not None:
+                        agent_id = self._register_sub_agent("browser_agent", task_description, slot)
                         # Its own box in the chat, under the main agent's
                         self._safe_cli_emit("sub_start", agent_id, "browser", task_description)
                         with self._cli_agent_lock:
@@ -843,63 +905,115 @@ class ControllerView:
                             "action": "tool",
                             "tool": "sub_agent",
                             "agent_type": "browser_agent",
-                            "id": agent_id,
+                            "id": slot,
                             "task": task_description,
-                            "message": "Browser Agent started in parallel. Continue with other tasks."
+                            "message": f"Assigned browser_agent id {slot}. It runs in parallel: continue with other tasks."
                         })
 
-                elif action_type == "sub_agent":
-                    # DISPATCH MODE: spawn CLI agent
+                elif action_type == "sub_agent" and action_item.get("agent_type") == "android_agent":
+                    # DISPATCH MODE: start the Android agent on the checked phone.
+                    # Not online yet (still connecting) or no phone: say so and start
+                    # nothing; its one slot busy: the same.
                     task_description = action_item.get("value", "")
-                    logger.info(f"Starting CLI Agent for task: {task_description}")
-                    
-                    result_file = app_data_dir() / "cli_agent_result" / f"result_{int(time.time() * 1000)}.json"
+                    android_state = self.android_state()
+                    slot = self._free_slot("android_agent") if android_state == "online" else None
+                    if android_state == "online" and slot is None:
+                        results.append(self._slots_busy("android_agent"))
+                    elif android_state != "online":
+                        if android_state == "checking":
+                            message = ("android_agent is still connecting to the phone. Carry on with other "
+                                       "work: start it once its slot in <sub_agents> reads empty.")
+                        else:
+                            reason = ((getattr(self.android, "reason", "") or "no Android phone is connected")
+                                      if self.daisy_chain else "phones are only reachable in Daisy chain mode")
+                            message = f"android_agent is currently offline: {reason}."
+                        results.append({
+                            "status": "error",
+                            "action": "tool",
+                            "tool": "sub_agent",
+                            "agent_type": "android_agent",
+                            "message": message
+                        })
+                    else:
+                        logger.info(f"Starting Android Agent for task: {task_description}")
+                        from AutoCua.universal_tool.android_agent import service as android_agent
+                        try:
+                            run = android_agent.start(task_description, self.provider, self.model,
+                                                      api_key=self.api_key, speed=self.speed,
+                                                      link=self.android)
+                        except android_agent.AndroidAgentError as e:
+                            results.append({
+                                "status": "error",
+                                "action": "tool",
+                                "tool": "sub_agent",
+                                "agent_type": "android_agent",
+                                "message": str(e)
+                            })
+                        else:
+                            agent_id = self._register_sub_agent("android_agent", task_description, slot)
+                            # Its own box in the chat, under the main agent's
+                            self._safe_cli_emit("sub_start", agent_id, "android", task_description)
+                            with self._cli_agent_lock:
+                                self._android_tasks.append({"id": agent_id, "task": task_description, "run": run})
+                            threading.Thread(target=self._watch_android_agent, args=(agent_id, run),
+                                             daemon=True).start()
+                            results.append({
+                                "status": "success",
+                                "action": "tool",
+                                "tool": "sub_agent",
+                                "agent_type": "android_agent",
+                                "id": slot,
+                                "task": task_description,
+                                "message": (f"Assigned android_agent id {slot} on {self.android.name}. It runs "
+                                            f"in parallel: continue with other tasks.")
+                            })
+
+                elif action_type == "sub_agent":
+                    # DISPATCH MODE: spawn CLI agent, in the first free coder_agent slot
+                    task_description = action_item.get("value", "")
+                    slot = self._free_slot("coder_agent")
+                    if slot is None:
+                        results.append(self._slots_busy("coder_agent"))
+                        continue
+                    logger.info(f"Starting CLI Agent {slot} for task: {task_description}")
+
+                    # Unique even for four coders started in one batch
+                    result_file = (app_data_dir() / "cli_agent_result"
+                                   / f"result_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}.json")
                     result_file.parent.mkdir(parents=True, exist_ok=True)
                     
-                    # Build CLI command based on compiled vs dev mode
-                    if IS_COMPILED:
-                        exe_dir = os.path.dirname(sys.executable)
-                        main_exe = os.path.join(exe_dir, "AutoCua.exe")
-                        cli_cmd = [
-                            main_exe, "--cli-mode",
-                            "--task", task_description,
-                            "--provider", self.provider,
-                            "--model", self.model,
-                            "--result", str(result_file)
-                        ]
-                    else:
-                        cli_cmd = [
-                            sys.executable, "-m", "AutoCua.windows.agent.coder",
-                            "--task", task_description,
-                            "--provider", self.provider,
-                            "--model", self.model,
-                            "--result", str(result_file)
-                        ]
+                    # Start the Rust coder (AutoCua/coder/__main__.py)
+                    cli_cmd = [
+                        sys.executable, "-m", "AutoCua.coder",
+                        "--task", task_description,
+                        "--provider", self.provider,
+                        "--model", self.model,
+                        "--result", str(result_file)
+                    ]
                     
                     if self.api_key:
                         cli_cmd.extend(["--api_key", self.api_key])
 
-                    # Shell use: this coder's token usage drives the memory bar.
-                    # Never set for main-agent dispatches (this view's flag is
-                    # False there) — and minions have their own dispatch path.
+                    # Shell use: the coder sends its token usage up stdout for
+                    # the memory bar. Never set for main-agent dispatches (this
+                    # view's flag is False there).
                     if self.cli_report_usage:
                         cli_cmd.append("--report-usage")
 
                     # Shell-use conversation: which request of the chat this is
-                    # (the coder tags its task <user_request=N>). Omitted -> 1.
+                    # (the coder's <user_request=N>). Omitted -> 1.
                     if self.cli_request_no and int(self.cli_request_no) > 1:
                         cli_cmd.extend(["--request-no", str(int(self.cli_request_no))])
 
-                    # Shell-use conversation: the chat's history file (seed in,
-                    # per-step snapshots out). Absent for main-agent dispatches
-                    # and minions — their coders stay stateless.
+                    # Shell-use conversation: the chat's history file (the coder
+                    # seeds from it and snapshots back into it). Absent for
+                    # main-agent dispatches.
                     if self.cli_history_file:
                         cli_cmd.extend(["--history", str(self.cli_history_file)])
 
                     # Propagate external_terminal to the CLI subprocess. In app.py UI mode
                     # main agent has external_terminal=False; pass --no_external_terminal so
-                    # the spawned CLI keeps its own minions on PIPE (required for the
-                    # __MINION_UI_EVENT__ marker bridge to reach the frontend).
+                    # the coder keeps its own subagents out of new terminal windows.
                     if not self.external_terminal:
                         cli_cmd.append("--no_external_terminal")
 
@@ -964,7 +1078,7 @@ class ControllerView:
 
                     # Track in active list, and as a row of <sub_agents>
                     task_id = result_file.stem
-                    agent_id = self._register_sub_agent("coder_agent", task_description)
+                    agent_id = self._register_sub_agent("coder_agent", task_description, slot)
                     with self._cli_agent_lock:
                         self._cli_tasks.append({
                             "id": agent_id,
@@ -1027,145 +1141,15 @@ class ControllerView:
                         "action": "tool",
                         "tool": "sub_agent",
                         "agent_type": "coder_agent",
-                        "id": agent_id,
+                        "id": slot,
                         "task": task_description,
-                        "message": "Coder Agent started in parallel. Continue with other tasks."
+                        "message": f"Assigned coder_agent id {slot}. It runs in parallel: continue with other tasks."
                     }
                     results.append(result)
-
-                elif action_type == "minion":
-                    # DISPATCH MODE: spawn a read-only minion sub-agent.
-                    # Multiple minions in one action_list spawn in parallel; the
-                    # implicit-await block at the end of this action loop blocks
-                    # until ALL spawned minions have written their result file.
-                    minion_query = action_item.get("value", "")
-                    logger.info(f"Starting Minion for query: {minion_query}")
-
-                    result_file = app_data_dir() / "cli_minion_result" / f"result_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}.json"
-                    result_file.parent.mkdir(parents=True, exist_ok=True)
-                    minion_session_id = uuid.uuid4().hex[:8]
-
-                    if IS_COMPILED:
-                        exe_dir = os.path.dirname(sys.executable)
-                        main_exe = os.path.join(exe_dir, "AutoCua.exe")
-                        cli_cmd = [
-                            main_exe, "--minion-mode",
-                            "--task", minion_query,
-                            "--provider", self.provider,
-                            "--model", self.model,
-                            "--result", str(result_file),
-                        ]
-                    else:
-                        cli_cmd = [
-                            sys.executable, "-m", "AutoCua.windows.agent.minions",
-                            "--task", minion_query,
-                            "--provider", self.provider,
-                            "--model", self.model,
-                            "--result", str(result_file),
-                        ]
-
-                    if self.api_key:
-                        cli_cmd.extend(["--api_key", self.api_key])
-
-                    cli_env = os.environ.copy()
-                    cli_env["PYTHONUNBUFFERED"] = "1"
-                    minion_proc = None
-
-                    if self.external_terminal:
-                        try:
-                            new_console_flag = (
-                                subprocess.CREATE_NEW_CONSOLE
-                                if sys.platform == "win32"
-                                else 0
-                            )
-                            minion_proc = subprocess.Popen(
-                                cli_cmd, creationflags=new_console_flag, env=cli_env
-                            )
-                            debug_log(f"Minion launched in new console (PID: {minion_proc.pid})")
-                        except Exception as e:
-                            debug_log(f"Minion failed to start in new console: {e}", "ERROR")
-                    else:
-                        try:
-                            minion_proc = subprocess.Popen(
-                                cli_cmd,
-                                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
-                                stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE,
-                                env=cli_env,
-                            )
-                            debug_log(f"Minion subprocess started (PID: {minion_proc.pid})")
-                        except Exception as e:
-                            debug_log(f"Minion subprocess failed to start: {e}", "ERROR")
-
-                    task_id = result_file.stem
-                    with self._cli_agent_lock:
-                        self._minion_tasks.append({
-                            "query": minion_query,
-                            "subprocess": minion_proc,
-                            "result_file": result_file,
-                            "session_id": minion_session_id,
-                        })
-
-                    self._safe_cli_emit("task_start", task_id, f"[minion] {minion_query}")
-                    if minion_proc is not None and not self.external_terminal:
-                        for pipe, stream_name in (
-                            (minion_proc.stdout, "out"),
-                            (minion_proc.stderr, "err"),
-                        ):
-                            t = threading.Thread(
-                                target=self._read_cli_stream,
-                                args=(pipe, task_id, stream_name),
-                                daemon=True,
-                            )
-                            t.start()
-
-                    def watch_minion_result(rf=result_file, q=minion_query, sid=minion_session_id):
-                        while True:
-                            if rf.exists():
-                                try:
-                                    with open(rf, 'r', encoding='utf-8') as f:
-                                        result_data = json.load(f)
-                                    rf.unlink()
-                                    self._minion_complete_callback(result_data, rf, q, sid)
-                                except Exception as e:
-                                    logger.error(f"Error reading minion result: {e}")
-                                break
-                            time.sleep(1)
-
-                    watcher_thread = threading.Thread(target=watch_minion_result)
-                    watcher_thread.daemon = True
-                    watcher_thread.start()
-
-                    # Placeholder — patched after the implicit-await at end of action loop.
-                    results.append({
-                        "_pending_minion": True,
-                        "query": minion_query,
-                        "session_id": minion_session_id,
-                    })
-
-                elif action_type == "plan":
-                    plan_op = action_item.get("op", "set")
-                    success, detail = self.plan_service.apply_op(
-                        plan_op,
-                        action_item.get("value", ""),
-                        action_item.get("from", 0),
-                        action_item.get("to", 0),
-                    )
-                    if success:
-                        result = {"status": "success", "action": "plan_updated", "op": plan_op}
-                        results.append(result)
-                    else:
-                        return {
-                            "status": "error",
-                            "action": "plan_failed",
-                            "op": plan_op,
-                            "message": detail
-                        }
 
                 elif action_type == "todo_list":
                     todo_value = action_item.get("value")
                     self.task_tracker.save_todo(todo_value)
-                    self._emit_todo_update()
                     result = {"status": "success", "action": "todo_created"}
                     results.append(result)
 
@@ -1173,7 +1157,6 @@ class ControllerView:
                     task_number = int(action_item.get("value", "0"))
                     success = self.task_tracker.update_task(task_number)
                     if success:
-                        self._emit_todo_update()
                         result = {"status": "success", "action": "todo_updated", "task": task_number}
                         results.append(result)
                     else:
@@ -1212,7 +1195,8 @@ class ControllerView:
                             self.controller_service.release_all_inputs()
                             return {"status": "stopped", "action": "stop", "message": "Stopped by user"}
                         with self._cli_agent_lock:
-                            if len(self._cli_tasks) == 0 and len(self._browser_tasks) == 0:
+                            if len(self._cli_tasks) == 0 and len(self._browser_tasks) == 0 \
+                                    and len(self._android_tasks) == 0:
                                 break
                         time.sleep(1)
                     
@@ -1221,175 +1205,35 @@ class ControllerView:
 
                 # Shell command execution (new flat format)
                 elif action_type == "shell":
-                    if self.cli_service:
-                        # CLI agent mode — command + input fields
-                        command = action_item.get("command", "")
-                        input_text = action_item.get("input", None)
-                        result = self.cli_service.shell(command, input_text)
-                    else:
-                        # Main agent mode — value field only, with frontend animation
-                        command = action_item.get("value", "")
-                        
-                        # Signal frontend: terminal card appears, screenshot slides down
-                        if self.shell_callback:
-                            self.shell_callback("start", command)
-                        
-                        result = self.shell_service.run(command)
-                        
-                        # Signal frontend: show success/fail result
-                        if self.shell_callback:
-                            shell_status = result.get("status", "failed")
-                            shell_output = result.get("output", result.get("error", ""))
-                            self.shell_callback("result", {"status": shell_status, "output": shell_output or ""})
-                            # Hold result on screen for 2 seconds
-                            time.sleep(2)
-                            # Signal frontend: terminal card fades out, screenshot slides up
-                            self.shell_callback("end")
-                            # Wait for CSS fade-out to complete before next action
-                            time.sleep(0.7)
-                        
+                    # Main agent mode — value field only, with frontend animation
+                    command = action_item.get("value", "")
+                    
+                    # Signal frontend: terminal card appears, screenshot slides down
+                    if self.shell_callback:
+                        self.shell_callback("start", command)
+                    
+                    result = self.shell_service.run(command)
+                    
+                    # Signal frontend: show success/fail result
+                    if self.shell_callback:
+                        shell_status = result.get("status", "failed")
+                        shell_output = result.get("output", result.get("error", ""))
+                        self.shell_callback("result", {"status": shell_status, "output": shell_output or ""})
+                        # Hold result on screen for 2 seconds
+                        time.sleep(2)
+                        # Signal frontend: terminal card fades out, screenshot slides up
+                        self.shell_callback("end")
+                        # Wait for CSS fade-out to complete before next action
+                        time.sleep(0.7)
+                    
                     results.append(result)
                     if result.get("status") == "error" and result.get("error"):
                         return result
-                
-                elif action_type == "view":
-                    if self.cli_service:
-                        result = self.cli_service.view(
-                            path=action_item.get("path", ""),
-                            start=action_item.get("start", 0),
-                            end=action_item.get("end", 0),
-                        )
-                        results.append(result)
-                    else:
-                        return {
-                            "status": "error",
-                            "action": "view",
-                            "message": "CLI service not initialized (cli_mode=False)"
-                        }
-
-                elif action_type == "grep":
-                    if self.cli_service:
-                        result = self.cli_service.grep(
-                            pattern=action_item.get("pattern", ""),
-                            path=action_item.get("path", ""),
-                            glob_filter=action_item.get("glob", ""),
-                            output_mode=action_item.get("output_mode", "content"),
-                            case_insensitive=action_item.get("case_insensitive", False),
-                            head_limit=action_item.get("head_limit", 50),
-                            context=action_item.get("context", 0),
-                        )
-                        results.append(result)
-                    else:
-                        return {
-                            "status": "error",
-                            "action": "grep",
-                            "message": "CLI service not initialized (cli_mode=False)"
-                        }
-
-                elif action_type == "glob":
-                    if self.cli_service:
-                        result = self.cli_service.glob(
-                            pattern=action_item.get("pattern", ""),
-                            path=action_item.get("path", ""),
-                            head_limit=action_item.get("head_limit", 100),
-                        )
-                        results.append(result)
-                    else:
-                        return {
-                            "status": "error",
-                            "action": "glob",
-                            "message": "CLI service not initialized (cli_mode=False)"
-                        }
-
-                elif action_type == "write":
-                    if self.cli_service:
-                        path = action_item.get("path", "")
-                        line = action_item.get("line", 1)
-                        content = action_item.get("content", "")
-                        result = self.cli_service.write(path, line, content)
-                        results.append(result)
-                    else:
-                        return {
-                            "status": "error",
-                            "action": "write",
-                            "message": "CLI service not initialized (cli_mode=False)"
-                        }
-                
-                elif action_type == "replace":
-                    if self.cli_service:
-                        path = action_item.get("path", "")
-                        line = action_item.get("line", 0)
-                        old_block = action_item.get("old_block", "")
-                        new_block = action_item.get("new_block", "")
-                        result = self.cli_service.replace(path, line, old_block, new_block)
-                        results.append(result)
-                    else:
-                        return {
-                            "status": "error",
-                            "action": "replace",
-                            "message": "CLI service not initialized (cli_mode=False)"
-                        }
-                
-                elif action_type == "exit":
-                    summary = action_item.get("value")
-                    logger.info(f"CLI Agent Exit: {summary}")
-                    return {"status": "success", "action": "exit", "summary": summary}
 
                 # Check if last action was stopped
                 if results and results[-1].get("status") == "stopped":
                     self.controller_service.release_all_inputs()
                     return results[-1]
-
-            # Implicit await: if any minions were dispatched in this action, block
-            # until all of them have written their result files, then patch each
-            # placeholder in `results` with the structured tool response. Single
-            # minion → wait for that one. N minions → wait for all N (parallel).
-            with self._cli_agent_lock:
-                pending_minion_count = len(self._minion_tasks)
-            if pending_minion_count > 0:
-                while True:
-                    if self.stop_event is not None and self.stop_event.is_set():
-                        # User cancel — terminate any minions still running
-                        with self._cli_agent_lock:
-                            for t in self._minion_tasks:
-                                proc = t.get("subprocess")
-                                if proc and proc.poll() is None:
-                                    try:
-                                        proc.terminate()
-                                    except Exception:
-                                        pass
-                            self._minion_tasks.clear()
-                        break
-                    with self._cli_agent_lock:
-                        if not self._minion_tasks:
-                            break
-                    time.sleep(0.5)
-
-                # Patch placeholder entries with real outcomes (match by session_id).
-                with self._cli_agent_lock:
-                    completed_by_sid = {c["session_id"]: c for c in self._minion_completed}
-                for i, r in enumerate(results):
-                    if isinstance(r, dict) and r.get("_pending_minion"):
-                        sid = r.get("session_id")
-                        completion = completed_by_sid.get(sid)
-                        if completion is None:
-                            results[i] = {
-                                "status": "error",
-                                "action": "minion_completed",
-                                "query": r.get("query", ""),
-                                "output": "Minion did not return a result (subprocess crashed or was terminated).",
-                            }
-                        else:
-                            results[i] = {
-                                "status": "success" if completion.get("status") == "complete" else "error",
-                                "action": "minion_completed",
-                                "query": r.get("query", ""),
-                                "output": completion.get("summary", ""),
-                            }
-                # Clear consumed completions so a future action's minions start fresh.
-                with self._cli_agent_lock:
-                    self._minion_completed = [c for c in self._minion_completed
-                                              if c["session_id"] not in completed_by_sid]
 
             if len(results) == 0:
                 return {"status": "error", "message": "No valid action found"}
@@ -1401,218 +1245,6 @@ class ControllerView:
         except Exception as e:
             logger.error(f"Error routing action: {str(e)}")
             return {"status": "error", "message": str(e)}
-    
-    def _route_legacy_action(self, action_item):
-        """
-        Handle old nested action format used by CLI agent
-        Format: {"action_key": action_value}
-        
-        Args:
-            action_item (dict): Single action in old nested format
-            
-        Returns:
-            dict: Result of the action execution, or None if not handled
-        """
-        for action_key, action_value in action_item.items():
-            
-            if action_key == "click":
-                return self.controller_service.click(action_value)
-            
-            elif action_key == "input":
-                if isinstance(action_value, dict):
-                    element_idx = action_value.get("id")
-                    text_value = action_value.get("text")
-                    return self.controller_service.input(element_idx, text_value)
-            
-            elif action_key == "scroll":
-                if isinstance(action_value, dict):
-                    element_idx = action_value.get("id")
-                    direction = action_value.get("direction")
-                    return self.controller_service.scroll(element_idx, direction)
-            
-            elif action_key == "typewrite":
-                return self.controller_service.typewrite(action_value)
-                    
-            elif action_key == "double_click":
-                return self.controller_service.double_click(action_value)
-                    
-            elif action_key == "right_click":
-                return self.controller_service.right_click(action_value)
-
-            elif action_key == "hotkey":
-                return self.hotkey_service.send(action_value)
-            
-            elif action_key == "wait":
-                wait_time = float(action_value)
-                logger.info(f"Waiting for {wait_time} seconds...")
-                time.sleep(wait_time)
-                logger.info(f"Wait completed")
-                return {"status": "success", "action": "tool", "tool": "wait", "duration": wait_time}
-            
-            elif action_key == "shell":
-                if self.cli_service:
-                    if isinstance(action_value, str):
-                        command = action_value
-                        input_text = None
-                    else:
-                        command = action_value.get("command", "")
-                        input_text = action_value.get("input", None)
-                    return self.cli_service.shell(command, input_text)
-                else:
-                    return {
-                        "status": "error",
-                        "action": "shell",
-                        "message": "CLI service not initialized (cli_mode=False)"
-                    }
-            
-            elif action_key == "view":
-                if self.cli_service:
-                    if isinstance(action_value, dict):
-                        return self.cli_service.view(
-                            path=action_value.get("path", ""),
-                            start=action_value.get("start", 0),
-                            end=action_value.get("end", 0),
-                        )
-                    return self.cli_service.view(action_value)
-                else:
-                    return {
-                        "status": "error",
-                        "action": "view",
-                        "message": "CLI service not initialized (cli_mode=False)"
-                    }
-
-            elif action_key == "grep":
-                if self.cli_service:
-                    if isinstance(action_value, dict):
-                        return self.cli_service.grep(
-                            pattern=action_value.get("pattern", ""),
-                            path=action_value.get("path", ""),
-                            glob_filter=action_value.get("glob", ""),
-                            output_mode=action_value.get("output_mode", "content"),
-                            case_insensitive=action_value.get("case_insensitive", False),
-                            head_limit=action_value.get("head_limit", 50),
-                            context=action_value.get("context", 0),
-                        )
-                    return self.cli_service.grep(pattern=str(action_value))
-                else:
-                    return {
-                        "status": "error",
-                        "action": "grep",
-                        "message": "CLI service not initialized (cli_mode=False)"
-                    }
-
-            elif action_key == "glob":
-                if self.cli_service:
-                    if isinstance(action_value, dict):
-                        return self.cli_service.glob(
-                            pattern=action_value.get("pattern", ""),
-                            path=action_value.get("path", ""),
-                            head_limit=action_value.get("head_limit", 100),
-                        )
-                    return self.cli_service.glob(pattern=str(action_value))
-                else:
-                    return {
-                        "status": "error",
-                        "action": "glob",
-                        "message": "CLI service not initialized (cli_mode=False)"
-                    }
-
-            elif action_key == "write":
-                if self.cli_service:
-                    path = action_value.get("path", "")
-                    line = action_value.get("line", 1)
-                    content = action_value.get("content", "")
-                    return self.cli_service.write(path, line, content)
-                else:
-                    return {
-                        "status": "error",
-                        "action": "write",
-                        "message": "CLI service not initialized (cli_mode=False)"
-                    }
-            
-            elif action_key == "replace":
-                if self.cli_service:
-                    path = action_value.get("path", "")
-                    line = action_value.get("line", 0)
-                    old_block = action_value.get("old_block", "")
-                    new_block = action_value.get("new_block", "")
-                    return self.cli_service.replace(path, line, old_block, new_block)
-                else:
-                    return {
-                        "status": "error",
-                        "action": "replace",
-                        "message": "CLI service not initialized (cli_mode=False)"
-                    }
-                    
-            elif action_key == "web":
-                query = action_value
-                logger.info(f"Performing web search: {query}")
-
-                if self.web_callback:
-                    self.web_callback("start")
-                self._safe_cli_emit("web_loading_start")
-
-                self._stop_loading = False
-                loading_thread = threading.Thread(target=self._web_loading_animation)
-                loading_thread.daemon = True
-                loading_thread.start()
-                
-                try:
-                    web_service = WebService(self.provider, self.model, self.api_key, stop_event=self.stop_event)
-                    web_result = web_service.search(query)
-                finally:
-                    self._stop_loading = True
-                    loading_thread.join(timeout=1)
-                    if sys.stdout.isatty():
-                        sys.stdout.write("\r" + " " * 50 + "\r")
-                        sys.stdout.flush()
-
-                    if self.web_callback:
-                        self.web_callback("end")
-                    self._safe_cli_emit("web_loading_end")
-
-                return {
-                    "status": "success",
-                    "action": "tool",
-                    "tool": "web",
-                    "query": query,
-                    "result": web_result
-                }
-            
-            elif action_key == "todo_list":
-                self.task_tracker.save_todo(action_value)
-                self._emit_todo_update()
-                return {"status": "success", "action": "todo_created"}
-
-            elif action_key == "update_todo":
-                success = self.task_tracker.update_task(action_value)
-                if success:
-                    self._emit_todo_update()
-                    return {"status": "success", "action": "todo_updated", "task": action_value}
-                else:
-                    return {
-                        "status": "error",
-                        "action": "todo_update_failed",
-                        "message": "Could not update task"
-                    }
-            
-            elif action_key == "scratchpad":
-                success = self.scratchpad_service.append_scratchpad(action_value)
-                if success:
-                    return {"status": "success", "action": "scratchpad_added", "scratchpad": action_value}
-                else:
-                    return {
-                        "status": "error",
-                        "action": "scratchpad_failed",
-                        "message": "Could not add scratchpad entry"
-                    }
-
-            elif action_key == "exit":
-                summary = action_value
-                logger.info(f"CLI Agent Exit: {summary}")
-                return {"status": "success", "action": "exit", "summary": summary}
-
-        return None
     
     def set_elements(self, elements_mapping, application_name=""):
         """Set the elements mapping in controller service"""

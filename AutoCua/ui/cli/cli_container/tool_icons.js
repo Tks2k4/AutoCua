@@ -12,7 +12,7 @@
 //   createMascot(canvas, size)                -> { setGlow(on), dispose }  (the round agent head, its eyes look around)
 //   createFaceIcon(canvas, {color, size})     -> { show, clear, dispose, addStep, addAction }
 //                                                (the chain one icon at a time, one colour: a
-//                                                 Shell use minion bot's visor, coder_card.js)
+//                                                 Coder minion bot's visor, coder_card.js)
 // where `tool` = { name: <action type>, arg: <label param> }. Unmapped names (todo/
 // scratchpad/exit) are skipped by the chain — they're shown elsewhere.
 (function () {
@@ -688,7 +688,7 @@
        Fixed, generic captions like the main agent — NOT the real command / args. */
     var CODER_TOOL_MAP = {
         shell:   { shape: 'shell',   label: 'executed shell' },
-        view:    { shape: 'view',    label: 'viewed a file' },
+        read:    { shape: 'view',    label: 'read a file' },
         grep:    { shape: 'grep',    label: 'used grep' },
         glob:    { shape: 'glob',    label: 'used glob' },
         write:   { shape: 'write',   label: 'wrote a file' },
@@ -696,6 +696,7 @@
         web:     { shape: 'web',     label: 'searching the web' },
         wait:    { shape: 'loader',  label: 'waiting' },
         minion:  { shape: 'minion',  label: 'dispatched minion' },
+        subagent: { shape: 'minion', label: 'dispatched subagent' },
         plan:    { shape: 'plan',    label: 'planning next steps' },
     };
     // todo_list / update_todo / scratchpad / exit are intentionally absent — they are surfaced
@@ -756,7 +757,7 @@
     function dropStep(step) { var i = liveSteps.indexOf(step); if (i >= 0) liveSteps.splice(i, 1); }
 
     // The agent's round head (spherePainter: its eyes look around), standalone and at
-    // any size — the Shell-use terminal shows it at the start of its line. Rides the
+    // any size — the Coder terminal shows it at the start of its line. Rides the
     // shared rAF loop through the _render escape hatch, so no second loop starts.
     // spherePainter draws a 60-unit head already scaled by VSCALE, so pre-scale by
     // k about the centre to land it at exactly `size` px.

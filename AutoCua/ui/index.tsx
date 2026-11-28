@@ -61,6 +61,12 @@ function ChevronDown({ className }: { className: string }) {
     );
 }
 
+function PencilIcon({ className }: { className: string }) {
+    return (
+        <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 20h9"></path><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"></path></svg>
+    );
+}
+
 function TrashIcon() {
     return (
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -79,8 +85,11 @@ const PROVIDERS: [string, string, string, string][] = [
     ['perplexity', 'https://docs.perplexity.ai/guides/getting-started', 'Perplexity', 'pplx-...'],
     ['together', 'https://api.together.xyz/settings/api-keys', 'Together AI', 'Enter API key...'],
     ['cerebras', 'https://cloud.cerebras.ai', 'Cerebras', 'csk-...'],
+    ['requesty', 'https://app.requesty.ai/api-keys', 'Requesty', 'Enter API key...'],
     ['aws', 'https://console.aws.amazon.com/bedrock/home#/api-keys', 'AWS', 'ABSK...'],
+    ['hcompany', 'https://platform.hcompany.ai/settings/api-keys', 'H Company', 'hk-...'],
     ['google', 'https://aistudio.google.com/apikey', 'Google', 'AIza...'],
+    ['specstream', 'https://specstream.ai/workspace/keys', 'SpecStream', 'Enter API key...'],
 ];
 
 // Settings Panel Overlay (script.js, device_connect.js and left_bar.js drive it).
@@ -126,6 +135,17 @@ function SettingsOverlay() {
                                     {id === 'google' && <button className="gcp-vertex-btn" id="gcpVertexBtn" title="Configure GCP Vertex AI">GCP Vertex</button>}
                                 </div>
                             ))}
+                            {/* Ollama runs the model on this machine, so it has no key: its row
+                                says whether the Ollama app answers and how many models it offers
+                                (script.js loadOllamaStatus). Not a settings-provider-row, which
+                                Save and Delete treat as a key field. */}
+                            <div className="settings-local-row" id="ollamaRow">
+                                <a className="settings-provider-name" href="https://ollama.com/download" target="_blank">Ollama</a>
+                                <div className="settings-local-status" id="ollamaStatus">
+                                    <span className="settings-local-dot" aria-hidden="true"></span>
+                                    <span className="settings-local-text">On this computer · no API key needed</span>
+                                </div>
+                            </div>
                         </div>
                         <button className="settings-save-btn" id="settingsSaveBtn">Save</button>
                     </div>
@@ -148,17 +168,14 @@ function SettingsOverlay() {
                         </div>
                     </div>
 
-                    {/* Connect Device: phone automation. iPhone (iOS/WDA) is live;
-                        Android is disabled for now. Wired by device_connect.js. */}
+                    {/* Connect Device: phone automation, iPhone (iOS/WDA) and Android
+                        (adb + the phone helper). Wired by device_connect.js. */}
                     <div className="settings-view settings-device-view" id="settingsDeviceView">
                         <div className="settings-section-heading">Connect Device</div>
                         <div className="device-list">
 
                             {/* iPhone */}
                             <div className="device-option" id="deviceOptioniOS" role="button" tabIndex={0} aria-expanded="false" aria-label="Connect iPhone">
-                                <span className="device-logo device-logo-ios" aria-hidden="true">
-                                    <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12.152 6.896c-.948 0-2.415-1.078-3.96-1.04-2.04.027-3.91 1.183-4.961 3.014-2.117 3.675-.546 9.103 1.519 12.09 1.013 1.454 2.208 3.09 3.792 3.039 1.52-.065 2.09-.987 3.935-.987 1.831 0 2.35.987 3.96.948 1.637-.026 2.676-1.48 3.676-2.948 1.156-1.688 1.636-3.325 1.662-3.415-.039-.013-3.182-1.221-3.22-4.857-.026-3.04 2.48-4.494 2.597-4.559-1.429-2.09-3.623-2.324-4.39-2.376-2-.156-3.675 1.09-4.61 1.09zM15.53 3.83c.843-1.012 1.4-2.427 1.245-3.83-1.207.052-2.662.805-3.532 1.818-.78.896-1.454 2.338-1.273 3.714 1.338.104 2.715-.688 3.559-1.701" /></svg>
-                                </span>
                                 <span className="device-name">iPhone</span>
                                 <span className="device-chevron" aria-hidden="true">
                                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="9 6 15 12 9 18"></polyline></svg>
@@ -189,6 +206,20 @@ function SettingsOverlay() {
                                             <div className="dc-select-menu" id="dcDeviceMenu"></div>
                                         </div>
                                     </div>
+                                    {/* Bundle ID, optional: the prefix pairing signs the AutoCua app
+                                        with (<prefix>.WebDriverAgentRunner). Empty, pairing uses
+                                        com.AutoCua.<team ID>, the picked Apple team's own (shown as
+                                        the placeholder); a prefix typed here is saved as
+                                        IOS_BUNDLE_ID_PREFIX in the .env. Click to edit, Enter
+                                        saves, Esc undoes. Wired by device_connect.js. */}
+                                    <div className="dc-field">
+                                        <label className="dc-label" htmlFor="dcBundleInput">Bundle ID · optional</label>
+                                        <div className="dc-select dc-bundle" id="dcBundle">
+                                            <input className="dc-bundle-input" id="dcBundleInput" type="text"
+                                                spellCheck={false} autoComplete="off" autoCapitalize="off" />
+                                            <PencilIcon className="dc-bundle-icon" />
+                                        </div>
+                                    </div>
 
                                     <div className="dc-status" id="dcStatus" data-state="loading">
                                         <span className="dc-spinner" id="dcSpinner"></span>
@@ -199,7 +230,7 @@ function SettingsOverlay() {
                                     <button className="dc-action" id="dcAction" type="button" hidden></button>
 
                                     {/* Paired devices (paired_devices.json): a device in this list
-                                        is paired: the Apple logo in the chat box just activates it.
+                                        is paired: picking iOS in the chat box just activates it.
                                         × forgets the device. */}
                                     <div className="dc-paired" id="dcPaired" hidden>
                                         <div className="dc-label">Paired devices</div>
@@ -208,13 +239,47 @@ function SettingsOverlay() {
                                 </div>
                             </div>
 
-                            {/* Android (future) */}
-                            <div className="device-option is-disabled" id="deviceOptionAndroid" aria-disabled="true" data-tip="Added in a future update">
-                                <span className="device-logo device-logo-android" aria-hidden="true">
-                                    <svg viewBox="0 0 24 24" fill="currentColor"><path d="M6,18C6,18.55 6.45,19 7,19H8V22.5C8,23.33 8.67,24 9.5,24C10.33,24 11,23.33 11,22.5V19H13V22.5C13,23.33 13.67,24 14.5,24C15.33,24 16,23.33 16,22.5V19H17C17.55,19 18,18.55 18,18V8H6V18M3.5,8C2.67,8 2,8.67 2,9.5V16.5C2,17.33 2.67,18 3.5,18C4.33,18 5,17.33 5,16.5V9.5C5,8.67 4.33,8 3.5,8M20.5,8C19.67,8 19,8.67 19,9.5V16.5C19,17.33 19.67,18 20.5,18C21.33,18 22,17.33 22,16.5V9.5C22,8.67 21.33,8 20.5,8M15.53,2.16L16.84,0.85C17.03,0.66 17.03,0.34 16.84,0.14C16.64,-0.05 16.32,-0.05 16.13,0.14L14.65,1.62C13.85,1.23 12.95,1 12,1C11.04,1 10.14,1.23 9.34,1.63L7.85,0.14C7.66,-0.05 7.34,-0.05 7.15,0.14C6.95,0.34 6.95,0.66 7.15,0.85L8.46,2.16C6.97,3.26 6,5.01 6,7H18C18,5.01 17.03,3.25 15.53,2.16M10,5H9V4H10V5M15,5H14V4H15V5Z" /></svg>
-                                </span>
+                            {/* Android */}
+                            <div className="device-option" id="deviceOptionAndroid" role="button" tabIndex={0} aria-expanded="false" aria-label="Connect Android phone">
                                 <span className="device-name">Android</span>
-                                <span className="device-soon">Soon</span>
+                                <span className="device-chevron" aria-hidden="true">
+                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="9 6 15 12 9 18"></polyline></svg>
+                                </span>
+                            </div>
+
+                            {/* Android expandable panel: the iPhone's flow for an Android
+                                phone, with no account and nothing to install. Connect
+                                reads the phone over USB, starts its helper and reads one
+                                screen through it, then remembers it. Wired by
+                                device_connect.js. */}
+                            <div className="device-panel" id="devicePanelAndroid" hidden>
+                                <div className="dc-flow">
+                                    {/* Device dropdown (auto-selected) */}
+                                    <div className="dc-field">
+                                        <label className="dc-label">Device</label>
+                                        <div className="dc-select" id="dcAndroidDeviceSelect" role="button" tabIndex={0}>
+                                            <span className="dc-select-value placeholder" id="dcAndroidDeviceValue">Looking…</span>
+                                            <ChevronDown className="dc-select-chevron" />
+                                            <div className="dc-select-menu" id="dcAndroidDeviceMenu"></div>
+                                        </div>
+                                    </div>
+
+                                    <div className="dc-status" id="dcAndroidStatus" data-state="loading">
+                                        <span className="dc-spinner" id="dcAndroidSpinner"></span>
+                                        <span className="dc-check" id="dcAndroidCheck" hidden></span>
+                                        <span className="dc-status-text" id="dcAndroidStatusText">Looking for your Android phone…</span>
+                                    </div>
+                                    <div className="dc-steps" id="dcAndroidSteps" hidden></div>
+                                    <button className="dc-action" id="dcAndroidAction" type="button" hidden></button>
+
+                                    {/* Connected phones (android_paired/paired_devices.json): the
+                                        Android pick in the chat box starts the newest one that is
+                                        plugged in. × forgets the phone. */}
+                                    <div className="dc-paired" id="dcAndroidPaired" hidden>
+                                        <div className="dc-label">Connected devices</div>
+                                        <div className="dc-paired-list" id="dcAndroidPairedList"></div>
+                                    </div>
+                                </div>
                             </div>
 
                         </div>
@@ -312,19 +377,6 @@ function App() {
                         </div>
                         <button className="vertex-done-btn" id="vertexDoneBtn">Done</button>
                     </div>
-                </div>
-            </div>
-
-            {/* Shown while a Telegram task occupies the machine (fades the UI away) */}
-            <div className="telegram-task-overlay" id="telegramTaskOverlay">
-                <div className="telegram-task-content">
-                    <div className="telegram-task-orb">
-                        {/* The same stop orb the composer and the setup banner show
-                            (chat_input/pc_button.html); it starts hidden and pops in
-                            on 'pcbtn:show' from telegramOccupiedShow(). */}
-                        <iframe id="telegramTaskOrbFrame" src="chat_input/pc_button.html?zoom=2.8" scrolling="no" frameBorder="0"></iframe>
-                    </div>
-                    <div className="telegram-task-message">Currently occupied by Telegram</div>
                 </div>
             </div>
 

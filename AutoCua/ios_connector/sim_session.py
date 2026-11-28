@@ -37,8 +37,10 @@ from pathlib import Path
 
 from AutoCua.ios_connector.build_paths import wda_build_root
 from AutoCua.ios_connector.session import WDA_PORT, active_target
-
-_WDA_PROJECT = Path(__file__).resolve().parent / "WebDriverAgent" / "WebDriverAgent.xcodeproj"
+from AutoCua.utils.consent import allow_download
+# WebDriverAgent lives in AutoCua_data/WebDriverAgent and is never downloaded:
+# while it is missing, iOS automation is paused (utils/wda.py)
+from AutoCua.utils.wda import MISSING as _WDA_MISSING, wda_command, wda_project, wda_ready
 # OUTSIDE the repo on purpose — see build_paths: a checkout on the Desktop would
 # otherwise make the Simulator raise a TCC prompt mid-run, and a run that stops
 # for a dialog nobody can click is not automation. Still separate from the
@@ -61,7 +63,7 @@ _DEST_EMPTY_TTL = 30.0
 # A run installs a runtime ONLY when the caller named an iOS version this Mac
 # does not have — asking for 26.5 by name is consent to fetch 26.5. Nothing else
 # downloads mid-run: with no version named, "newest" means newest of what is
-# already here, and an empty set is an error pointing at setup_ios.sh, which is
+# already here, and an empty set is an error pointing at setup_mac.sh --ios, which is
 # where the one-time platform install belongs. AutoCua_IOS_AUTO_DOWNLOAD=0 blocks
 # even the named case.
 _AUTO_DOWNLOAD = os.environ.get("AutoCua_IOS_AUTO_DOWNLOAD", "1").strip().lower() \
@@ -121,7 +123,7 @@ def _targetable_udids(refresh=False):
         if (not refresh and _DEST_CACHE["at"]
                 and time.time() - _DEST_CACHE["at"] < _DEST_EMPTY_TTL):
             return cached                      # empty, or a failed probe, recently — don't spin
-        if not _WDA_PROJECT.exists():
+        if not wda_ready():
             return None
 
         def _unknown():
@@ -132,7 +134,7 @@ def _targetable_udids(refresh=False):
             return None
         try:
             out = subprocess.run(
-                ["xcodebuild", "-project", str(_WDA_PROJECT),
+                ["xcodebuild", "-project", str(wda_project()),
                  "-scheme", "WebDriverAgentRunner", "-showdestinations"],
                 capture_output=True, text=True, timeout=300)
         except Exception:
@@ -160,6 +162,13 @@ def _download_platform(version=None, log=print):
     cmd = ["xcodebuild", "-downloadPlatform", "iOS"]
     if version:
         cmd += ["-buildVersion", str(version)]
+    # Asked first, unless AutoCua_IOS_AUTO_DOWNLOAD says yes (1) or no (0) itself.
+    if os.environ.get("AutoCua_IOS_AUTO_DOWNLOAD") is None and not allow_download(
+            "the iOS{} Simulator platform".format(" " + str(version) if version else ""),
+            "Apple, through xcodebuild", "about 8.5 GB", log=lambda text: log("📱 " + text)):
+        return {"code": "download_declined",
+                "error": "The iOS Simulator platform is not installed, and is not downloaded without your yes.",
+                "hint": "Run it yourself: " + " ".join(cmd) + "   (or set AutoCua_IOS_AUTO_DOWNLOAD=1)"}
     log("📱 Installing the iOS{} simulator platform — multi-GB download, this "
         "takes a while.".format(" " + str(version) if version else ""))
     log("   {}   (AutoCua_IOS_AUTO_DOWNLOAD=0 turns this off)".format(" ".join(cmd)))
@@ -216,10 +225,11 @@ _RUNNER_SUFFIX = ".xctrunner"
 def _expected_runner_bundle_id():
     """Bundle id of the WebDriverAgentRunner-Runner.app THIS project builds:
     the WebDriverAgentRunner target's PRODUCT_BUNDLE_IDENTIFIER (the pairing
-    setup rewrites it from com.facebook.* to com.AutoCua.*) + ".xctrunner"."""
+    setup rewrites it from com.facebook.* to the bundle ID prefix, com.AutoCua.*
+    unless IOS_BUNDLE_ID_PREFIX sets another) + ".xctrunner"."""
     base = "com.facebook.WebDriverAgentRunner"
     try:
-        text = _WDA_PROJECT.joinpath("project.pbxproj").read_text(encoding="utf-8", errors="replace")
+        text = wda_project().joinpath("project.pbxproj").read_text(encoding="utf-8", errors="replace")
         # Each build configuration block names its Info.plist; the runner's is
         # WebDriverAgentRunner/Info.plist. Read the id from such a block.
         for m in re.finditer(r"INFOPLIST_FILE = WebDriverAgentRunner/Info\.plist;(.*?)\};", text, re.S):
@@ -399,7 +409,7 @@ def _pick(want, exclude, device=None):
                       "error": "Xcode cannot build to any installed simulator ({})".format(what),
                       "hint": "simctl lists {} and can boot them — that store is system-wide — but "
                               "the selected Xcode has no iOS platform support, so xcodebuild refuses "
-                              "every one. Run  bash setup_ios.sh  — it installs the missing platform (or do "
+                              "every one. Run  bash setup_mac.sh --ios  — it installs the missing platform (or do "
                               "it by hand: xcodebuild -downloadPlatform iOS), and check "
                               "`xcode-select -p` points at the Xcode you expect.".format(", ".join(installed) or "no runtimes")}
     if runtime_devices:
@@ -446,7 +456,7 @@ def resolve_simulator(ios_version=None, exclude=(), allow_download=None, log=pri
     # A run downloads exactly one thing: a runtime the caller NAMED and this Mac
     # does not have. Not "named but unbuildable" — that runtime is already on
     # disk and refetching it changes nothing. Not the missing platform either:
-    # that is a one-time ~8 GB install and belongs to setup_ios.sh, never to a
+    # that is a one-time ~8 GB install and belongs to setup_mac.sh --ios, never to a
     # surprise mid-run.
     if sim or not want or not allow_download or err.get("code") != "no_runtime":
         return sim, err
@@ -457,7 +467,7 @@ def resolve_simulator(ios_version=None, exclude=(), allow_download=None, log=pri
     if targetable is not None and not targetable:
         return None, {**err, "hint": (err.get("hint", "") + "  Note: Xcode cannot build to ANY "
                       "simulator on this Mac, so installing a runtime alone will not help — run  "
-                      "bash setup_ios.sh  first, it installs the missing iOS platform.").strip()}
+                      "bash setup_mac.sh --ios  first, it installs the missing iOS platform.").strip()}
 
     with _XCODE_LOCK:
         if _pick(want, exclude, device)[0] is None:  # another task may have just done it
@@ -673,22 +683,13 @@ class SimulatorSession:
         ("iphone" - the default - / "ipad" / an exact simulator name); udid
         pins an exact device and exclude skips devices other parallel tasks
         already claimed."""
-        # EVERY simulator run passes through activate() — one task, N parallel
-        # tasks, each parallel child process, the desktop app — so this is the
-        # one place worth fetching WebDriverAgent from. setup_ios.sh clones it
-        # for a checkout; a pip install runs no shell script, so it is cloned
-        # here instead, once, the first time a simulator is asked for.
-        if not _WDA_PROJECT.exists():
-            from AutoCua.utils.wda import ensure_wda, REPO, VERSION
-            ensure_wda()
-            if not _WDA_PROJECT.exists():
-                # Don't send a pip user to setup_ios.sh: the wheel holds the
-                # AutoCua package and nothing else, so that script is not on
-                # their disk to run. Spell out the one command that is.
-                return {"ok": False, "state": "error",
-                        "error": "WebDriverAgent project not found",
-                        "hint": f"Automatic fetch failed. Clone it by hand:  git clone --depth 1 "
-                                f"--branch {VERSION} {REPO} {_WDA_PROJECT.parent}"}
+        # EVERY simulator run passes through activate() (one task, N parallel
+        # tasks, each parallel child process, the desktop app), so this is where
+        # a simulator checks for WebDriverAgent. Nothing downloads it: while it is
+        # missing, iOS automation is paused, with the command that puts it in place.
+        if not wda_ready():
+            return {"ok": False, "state": "error", "code": "no_wda",
+                    "error": _WDA_MISSING, "hint": f"Put it in place with:  {wda_command()}"}
         owner = self._port_owner()
         if "pymobiledevice3" in owner and "forward" in owner:
             return {"ok": False, "state": "error", "code": "hardware_active",
@@ -781,7 +782,7 @@ class SimulatorSession:
                 # Scripts/build.sh uses. `test` leaves WDA serving until we kill it.
                 self._xcodebuild = subprocess.Popen(
                     ["xcodebuild",
-                     "-project", str(_WDA_PROJECT),
+                     "-project", str(wda_project()),
                      "-scheme", "WebDriverAgentRunner",
                      # Fully qualified on purpose: a bare "id=..." leaves the
                      # platform for xcodebuild to infer, which can fail to
