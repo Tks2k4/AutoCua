@@ -22,7 +22,9 @@ from Quartz import (
     kCGMouseEventClickState,
     kCGHIDEventTap, kCGEventSourceStatePrivate,
 )
-from ApplicationServices import AXIsProcessTrusted, AXUIElementPerformAction, AXUIElementCopyActionNames
+from ApplicationServices import (AXIsProcessTrusted, AXUIElementPerformAction, AXUIElementCopyActionNames,
+                                 AXUIElementCreateApplication, AXUIElementCopyElementAtPosition,
+                                 AXUIElementSetMessagingTimeout)
 from Cocoa import (NSWorkspace, NSApplicationActivateIgnoringOtherApps, NSData,
                    NSPasteboard, NSPasteboardItem, NSPasteboardTypeString)
 from ..tree.element import get_screen, _find_topmost_app_on_screen, find_app, ax_attr, get_frame, Rect
@@ -45,6 +47,14 @@ _PASTE_MARKERS = ("org.nspasteboard.TransientType", "org.nspasteboard.ConcealedT
 _EDITABLE_TYPES = frozenset({"TextField", "TextArea", "ComboBox"})
 _GAP_MAX_DEPTH = 3       # child levels followed to reach real content
 _GAP_MAX_CHILDREN = 50   # children read per level
+
+# The key that deletes what is selected: the same key on every keyboard layout.
+_KEY_DELETE = 51
+# What a key event carries by itself and keeps: the number pad and fn bits.
+_KEY_OWN_FLAGS = 0x200000 | 0x800000
+# A sandbox run: seconds an order to the second display may take before it counts as lost.
+_SANDBOX_CLICK_WAIT = 15
+_SANDBOX_TYPE_WAIT = 90
 
 
 class _ClipboardUnavailable(Exception):
@@ -76,6 +86,11 @@ class ControllerService:
         self.stop_event = stop_event
         # Where this batch's pointer actions landed, read by data_extraction.
         self.clicks = []
+        # A sandbox run: the screen tools work on the second display
+        # (CUA_Sandbox/mac/service.py) and the person's pointer and keyboard
+        # are never touched. Off by default: the main screen. The controller
+        # view sets it from the run's `control`.
+        self.sandbox = False
 
         trusted = AXIsProcessTrusted()
         if not trusted:
@@ -88,6 +103,10 @@ class ControllerService:
 
     def release_all_inputs(self):
         """Emergency release all hardware inputs (keyboard + mouse) via pyautogui."""
+        # A sandbox run pressed nothing of the person's: the keys and buttons
+        # held now are their own.
+        if self.sandbox:
+            return
         try:
             for key in ['shift', 'ctrl', 'alt', 'shiftleft', 'shiftright',
                         'ctrlleft', 'ctrlright', 'altleft', 'altright']:
@@ -143,7 +162,17 @@ class ControllerService:
         """
         Full click sequence with ONE event source (proven working approach):
         force-focus target app → warp cursor → move event → click down/up.
+
+        In a sandbox run the click goes to the second display instead: the
+        same point and count, sent by the sandbox to the app that has a
+        window there. No app comes in front and the pointer does not move.
+        A click it could not send is raised, and the tool that asked for it
+        reports the reason.
         """
+        if self.sandbox:
+            self._sandbox_click(x, y, click_count)
+            return
+
         self._force_focus_target_app()
 
         point = CGPointMake(float(x), float(y))
@@ -190,7 +219,15 @@ class ControllerService:
     def _warp_move_right_click(self, x, y):
         """
         Full right-click sequence with ONE event source.
+
+        Not in a sandbox run: the second display sends no right click. A
+        menu it opens in an app that is not in front takes the person's
+        keyboard for as long as it is open (Mac_CUA.rs, `press`). It is
+        raised here so that it can never fall through to the real pointer.
         """
+        if self.sandbox:
+            raise RuntimeError("right_click does not work on the second screen yet")
+
         self._force_focus_target_app()
 
         point = CGPointMake(float(x), float(y))
@@ -486,6 +523,105 @@ class ControllerService:
             except Exception:
                 pass
 
+    # ---- A sandbox run (AutoCua SB is picked): the tools' orders to the second display.
+    # The sandbox itself (CUA_Sandbox/mac/service.py) only carries an order to its program.
+    # What a click, typed text or a set text does there is the tools' own code, in
+    # tool/sandbox_tools.rs, which is built into that program.
+
+    def _sandbox_click(self, x, y, clicks=1):
+        """A sandbox run: `clicks` clicks of the left button at a point of the
+        second display, in the points all screens share (what a scan's rect
+        holds). The person's pointer does not move and nothing comes in front."""
+        from ...CUA_Sandbox.mac.service import sandbox
+        return sandbox().ask(f"click {float(x)} {float(y)} {int(clicks)}", _SANDBOX_CLICK_WAIT)
+
+    def _sandbox_type(self, text):
+        """A sandbox run: type a text into the app the agent last acted on (the
+        one it last clicked in, set a text in, or opened), at its caret. It
+        rides on key events handed to that app: the person's keyboard is not
+        used. A line end is the Return key."""
+        from ...CUA_Sandbox.mac.service import sandbox
+        return sandbox().ask("type " + str(text).encode("utf-8").hex(), _SANDBOX_TYPE_WAIT)
+
+    def _sandbox_set(self, number, text):
+        """A sandbox run: put a text into element `number` of the last scan, in
+        place of what is in it. The element is clicked first, so the app's
+        keyboard is in it afterwards."""
+        from ...CUA_Sandbox.mac.service import sandbox
+        return sandbox().ask(f"set {int(number)} " + str(text).encode("utf-8").hex(), _SANDBOX_TYPE_WAIT)
+
+    def _sandbox_web_page_at(self, x, y):
+        """A sandbox run: the process id of the app whose web page is at a
+        point of the second display. None when what is there is no part of a
+        web page: a field of a Mac app, or a browser's own address bar. Only
+        the app that has its window there, on the second display, is asked,
+        through Accessibility."""
+        try:
+            from ...CUA_Sandbox.mac.service import sandbox
+            left, top, wide, high = sandbox().place
+            if not (left <= x < left + wide and top <= y < top + high):
+                return None
+            pid = None
+            for window in Quartz.CGWindowListCopyWindowInfo(
+                    Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements,
+                    Quartz.kCGNullWindowID) or []:
+                box = window.get("kCGWindowBounds") or {}
+                # the window on top at the point. An app's strip of the menu bar is no window to type in.
+                if (window.get("kCGWindowLayer") == 0 and box.get("Height", 0) > 60
+                        and box.get("X", 0) <= x < box.get("X", 0) + box.get("Width", 0)
+                        and box.get("Y", 0) <= y < box.get("Y", 0) + box.get("Height", 0)):
+                    pid = int(window.get("kCGWindowOwnerPID") or 0)
+                    break
+            if not pid:
+                return None
+            app = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(app, 2.0)
+            error, element = AXUIElementCopyElementAtPosition(app, float(x), float(y), None)
+            if error != 0:
+                return None
+            for _ in range(60):          # up from what is at the point to the page it is in, if any
+                role = ax_attr(element, "AXRole") if element is not None else None
+                if role == "AXWebArea":
+                    return pid
+                if role in (None, "AXWindow", "AXApplication"):
+                    return None
+                element = ax_attr(element, "AXParent")
+        except Exception as e:
+            logger.warning(f"sandbox: could not tell whether {x},{y} is in a web page: {e}")
+        return None
+
+    def _sandbox_select_all(self, pid):
+        """A sandbox run: select all that is in the field an app's keyboard is
+        in, by pressing the app's own Select All menu entry (the one with the
+        shortcut Cmd+A) through Accessibility. No key is sent and no menu
+        opens. True when the entry was pressed."""
+        try:
+            app = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(app, 2.0)
+            bar = ax_attr(app, "AXMenuBar")
+            menus = list(ax_attr(bar, "AXChildren") or [])[1:] if bar is not None else []  # the first is the Apple menu
+            for menu in menus:
+                for inner in ax_attr(menu, "AXChildren") or []:
+                    for entry in ax_attr(inner, "AXChildren") or []:
+                        # Cmd+A and nothing else held: the modifiers are 0, or not there
+                        if ax_attr(entry, "AXMenuItemCmdChar") == "A" and not ax_attr(entry, "AXMenuItemCmdModifiers"):
+                            return AXUIElementPerformAction(entry, "AXPress") == 0
+        except Exception as e:
+            logger.warning(f"sandbox: Select All could not be pressed: {e}")
+        return False
+
+    def _sandbox_key(self, pid, keycode):
+        """A sandbox run: one key, down and up, handed to one app of the
+        second display by its process id. The person's keyboard is not used
+        and no app comes in front."""
+        source = CGEventSourceCreate(kCGEventSourceStatePrivate)   # none of the keys the person holds get in
+        events = [Quartz.CGEventCreateKeyboardEvent(source, keycode, down) for down in (True, False)]
+        for event in events:
+            Quartz.CGEventSetFlags(event, Quartz.CGEventGetFlags(event) & _KEY_OWN_FLAGS)   # no modifier held
+        for event in events:
+            Quartz.CGEventPostToPid(pid, event)
+            time.sleep(0.003)
+
     def input(self, index, value):
         """Input text into element by index"""
         try:
@@ -502,6 +638,43 @@ class ControllerService:
                 clipped_by = element_info.get('clipped_by', 'unknown container')
                 return {"status": "error", "action": "input", "index": index,
                         "message": f"Element is hidden (clipped by '{clipped_by}'). Scroll to make it visible first."}
+
+            # A sandbox run (AutoCua SB is picked): the text goes into the
+            # element on the second display, in place of what was there. The
+            # person's pointer, keyboard and clipboard are not used.
+            if self.sandbox:
+                value = "" if value is None else str(value)
+                x, y = self._rect_center(element_info['rect'])
+                page = self._sandbox_web_page_at(x, y)
+                # A field of a web page is typed into, as on the main screen:
+                # click, select all, delete, then the text on keys. A text
+                # that is only set shows in the page, but the page is not told
+                # (seen in Brave, in a rich text box: no input event came),
+                # and what was typed next came before it, not after it.
+                if page is not None:
+                    self._sandbox_click(x, y, 1)
+                    time.sleep(0.15)      # the page takes the click first
+                    if not self._sandbox_select_all(page):
+                        page = None       # no Select All to press: the text is set, as below
+                if page is not None:
+                    time.sleep(0.05)
+                    self._sandbox_key(page, _KEY_DELETE)
+                    time.sleep(0.05)
+                    # In a field of one line a line end is typed as a space:
+                    # the Return key would send the form the field is in.
+                    one_line = element_info.get('type') != 'TextArea'
+                    typed = self.typewrite(value.replace('\n', ' ') if one_line else value)
+                    if typed.get("status") != "success":
+                        return typed
+                else:
+                    # A field of a Mac app, or a browser's own (its address
+                    # bar): it is clicked and the whole text is set in it.
+                    self._sandbox_set(index, value)
+                self._note_click(index, x, y)
+                time.sleep(0.5)
+                return {"status": "success", "action": "input", "index": index, "value": value,
+                        "element_name": element_info.get('name', 'Unknown'),
+                        "message": "verify yourself using Raw Vision"}
 
             click_x, click_y = self._get_click_coords_for_element(element_info)
             self._warp_move_click(click_x, click_y, click_count=1)
@@ -790,6 +963,19 @@ class ControllerService:
     def typewrite(self, text):
         """Type text directly into currently focused location (no element targeting)."""
         try:
+            # A sandbox run: the sandbox types it into the app the agent last
+            # acted on, on the second display. The person's keyboard is not
+            # used. Long texts go in pieces, with a Stop check between them.
+            if self.sandbox:
+                text = "" if text is None else str(text)
+                for start in range(0, len(text), 200):
+                    if self.stop_event and self.stop_event.is_set():
+                        return {"status": "stopped", "action": "typewrite", "message": "Stopped by user"}
+                    self._sandbox_type(text[start:start + 200])
+                time.sleep(0.22)
+                return {"status": "success", "action": "typewrite", "text": text,
+                        "message": "verify yourself using visual"}
+
             # Multi-line: paste verbatim so auto-indenting editors don't compound
             # the indentation (see _paste_text). Replaces any active selection,
             # which is exactly what the line-edit workflow expects.
