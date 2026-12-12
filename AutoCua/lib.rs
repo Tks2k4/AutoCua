@@ -3,8 +3,8 @@
 //! (android/), the coder (coder/), the computer-use agent (computer/) and the
 //! iPhone agent (ios/agent/). The web tool (universal_tool/web/) and memory
 //! compression (memory_compression/), which every agent shares, Python's
-//! included, and the desktop app's chat memory (agent_conversation/) are
-//! parts of it too.
+//! included, the desktop app's chat memory (agent_conversation/) and the
+//! AI Browser app (ai_browser/) are parts of it too.
 //!
 //! ONE crate for all of them: this file, Cargo.toml, Cargo.lock and build.rs
 //! sit here in AutoCua/, and each agent's sources sit in its own folder,
@@ -72,7 +72,7 @@ pub mod browser {
     #[path = "connector/bridge.rs"]
     pub mod bridge;
     // The hand test for AutoCuaBridge (test.command): stages it, restarts the test
-    // Chrome and serves the bridge that writes each Test press under debug/.
+    // Chrome and serves the bridge that writes each Scan press under debug/.
     #[path = "connector/bridge_test.rs"]
     pub mod bridge_test;
     pub mod controller;
@@ -214,6 +214,8 @@ pub mod browser {
         m.add_function(pyo3::wrap_pyfunction!(bridge_test::bridge_test, m)?)?;
         m.add_function(pyo3::wrap_pyfunction!(bridge::idle_bridge_start, m)?)?;
         m.add_function(pyo3::wrap_pyfunction!(bridge::idle_bridge_stop, m)?)?;
+        m.add_function(pyo3::wrap_pyfunction!(bridge::idle_bridge_requests, m)?)?;
+        m.add_function(pyo3::wrap_pyfunction!(bridge::idle_bridge_answer, m)?)?;
         m.add_function(pyo3::wrap_pyfunction!(connector::is_blank_page, m)?)?;
         m.add_function(pyo3::wrap_pyfunction!(connector::blank_html, m)?)?;
         m.add_function(pyo3::wrap_pyfunction!(connector::ensure_tab, m)?)?;
@@ -1802,10 +1804,10 @@ mod system_part {
 }
 
 /// The Mac's pieces that moved from Python (AutoCua/mac), one file at a
-/// time: the controller's scratchpad and todo list, and the tool registry.
-/// Computer use itself is the shared agent in the computer part; these are
-/// what the Mac controller (mac/controller/view.py) and the agent use. The
-/// exact-Python helpers they use are the ones in ios::controller.
+/// time: the controller's scratchpad, todo list and shell file, and the tool
+/// registry. Computer use itself is the shared agent in the computer part;
+/// these are what the Mac controller (mac/controller/view.py) and the agent
+/// use. The exact-Python helpers they use are the ones in ios::controller.
 pub mod mac {
     use pyo3::prelude::*;
 
@@ -1818,6 +1820,14 @@ pub mod mac {
         pub mod task_tracker {
             pub mod service;
         }
+        /// The controller's tools that are Rust. Mac only: they are the
+        /// Mac's own programs (open, osascript).
+        #[cfg(target_os = "macos")]
+        pub mod tool {
+            /// shell: the applescript tool, and what the shell tool runs its
+            /// commands through on the Agent screen (view.py uses both).
+            pub mod shell;
+        }
     }
     /// Every tool the computer-use agent can call on the Mac, and its
     /// LLMManager.
@@ -1829,7 +1839,9 @@ pub mod mac {
     /// the folders are (AutoCua.agent_native.mac.controller.scratchpad.service).
     pub const NATIVE: &str = "AutoCua.agent_native.mac";
 
-    /// Fills the mac part.
+    /// Fills the mac part: what every system has, then on a Mac the
+    /// controller's shell file, also put in sys.modules under its full name
+    /// (mac/controller/tool/__init__.py imports it from there).
     pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         crate::system_part::register(
             m,
@@ -1837,13 +1849,27 @@ pub mod mac {
             controller::scratchpad::service::register,
             controller::task_tracker::service::register,
             tool_registry::service::register,
-        )
+        )?;
+        #[cfg(target_os = "macos")]
+        {
+            let py = m.py();
+            let shell = PyModule::new(py, &format!("{NATIVE}.controller.tool.shell"))?;
+            controller::tool::shell::register(&shell)?;
+            let tool = PyModule::new(py, &format!("{NATIVE}.controller.tool"))?;
+            tool.add("shell", &shell)?;
+            m.getattr("controller")?.setattr("tool", &tool)?;
+            let modules = py.import("sys")?.getattr("modules")?;
+            for (name, module) in [("tool", &tool), ("tool.shell", &shell)] {
+                modules.set_item(format!("{NATIVE}.controller.{name}"), module)?;
+            }
+        }
+        Ok(())
     }
 }
 
 /// Windows' pieces that moved from Python (AutoCua/windows), its own files
-/// in its own folders: the controller's scratchpad and todo list, and the
-/// tool registry.
+/// in its own folders: the controller's scratchpad, todo list and switch_app
+/// tool, and the tool registry.
 pub mod windows {
     use pyo3::prelude::*;
 
@@ -1856,6 +1882,16 @@ pub mod windows {
         pub mod task_tracker {
             pub mod service;
         }
+        /// The controller's tools that are Rust, one service.rs per tool
+        /// folder as in ../android/controller. Windows only: they are
+        /// Windows' own calls.
+        #[cfg(windows)]
+        pub mod tool {
+            /// switch_app: an app of <switch_app> on top (view.py calls it).
+            pub mod switch_app {
+                pub mod service;
+            }
+        }
     }
     /// Every tool the computer-use agent can call on Windows, and its
     /// LLMManager.
@@ -1866,7 +1902,9 @@ pub mod windows {
     /// This part's name in sys.modules (AutoCua.agent_native.windows...).
     pub const NATIVE: &str = "AutoCua.agent_native.windows";
 
-    /// Fills the windows part.
+    /// Fills the windows part: what every system has, then on Windows the
+    /// controller's switch_app tool, also put in sys.modules under its full
+    /// name (view.py imports it from there).
     pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         crate::system_part::register(
             m,
@@ -1874,7 +1912,25 @@ pub mod windows {
             controller::scratchpad::service::register,
             controller::task_tracker::service::register,
             tool_registry::service::register,
-        )
+        )?;
+        #[cfg(windows)]
+        {
+            let py = m.py();
+            let service = PyModule::new(py, &format!("{NATIVE}.controller.tool.switch_app.service"))?;
+            controller::tool::switch_app::service::register(&service)?;
+            let switch_app = PyModule::new(py, &format!("{NATIVE}.controller.tool.switch_app"))?;
+            switch_app.add("service", &service)?;
+            let tool = PyModule::new(py, &format!("{NATIVE}.controller.tool"))?;
+            tool.add("switch_app", &switch_app)?;
+            m.getattr("controller")?.setattr("tool", &tool)?;
+            let modules = py.import("sys")?.getattr("modules")?;
+            for (name, module) in
+                [("tool", &tool), ("tool.switch_app", &switch_app), ("tool.switch_app.service", &service)]
+            {
+                modules.set_item(format!("{NATIVE}.controller.{name}"), module)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -2365,16 +2421,36 @@ pub mod agent_conversation {
     }
 }
 
-/// AutoCua SB's second desktop on Windows
-/// (AutoCua/CUA_Sandbox/windows/Win_CUA.rs): the desktop itself, its picture,
-/// its scan and a program started on it, called from
-/// CUA_Sandbox/windows/service.py. It runs inside the app: no program of its
+/// The AI Browser app (AutoCua/ai_browser): what the left bar's AI Browser
+/// button makes, an app of the system's own that runs AutoCua with no window
+/// behind Chrome with the AutoCua extension (service.rs). Each system's own
+/// file, mac.rs, windows.rs and linux.rs, compiles everywhere, so a build on
+/// any one system checks them all, and runs on its own system only.
+/// AutoCua.agent_native.ai_browser for Python (ai_browser/__init__.py).
+pub mod ai_browser {
+    use pyo3::prelude::*;
+
+    pub mod linux;
+    pub mod mac;
+    pub mod service;
+    pub mod windows;
+
+    /// Fills AutoCua.agent_native.ai_browser.
+    pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        service::register(m)
+    }
+}
+
+/// Agent screen's second desktop on Windows
+/// (AutoCua/agent_screen/windows/Win_CUA.rs): the desktop itself, its picture
+/// and a program started on it, called from
+/// agent_screen/windows/service.py. It runs inside the app: no program of its
 /// own is built or started for it. Windows only: the file is Windows' own
-/// calls, and the other systems' builds leave it out. The #[path] lets the
-/// file keep its name and its folder.
+/// calls, and the other systems' builds leave it out. The #[path] lets Win_CUA.rs keep its name
+/// and its folder.
 #[cfg(windows)]
-#[path = "CUA_Sandbox/windows/Win_CUA.rs"]
-pub mod cua_sandbox;
+#[path = "agent_screen/windows/Win_CUA.rs"]
+pub mod agent_screen;
 
 /// The module: one part per agent, one for the web tool, one for memory
 /// compression and one for the chat memory, each also put in sys.modules
@@ -2384,7 +2460,7 @@ pub mod cua_sandbox;
 fn agent_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
     let modules = py.import("sys")?.getattr("modules")?;
-    let parts: [(&str, fn(&Bound<'_, PyModule>) -> PyResult<()>); 14] = [
+    let parts: [(&str, fn(&Bound<'_, PyModule>) -> PyResult<()>); 15] = [
         ("browser", browser::register),
         ("android", android::register),
         ("coder", coder::register),
@@ -2399,6 +2475,7 @@ fn agent_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         ("universal_tool", universal_tool::register),
         ("memory_compression", memory_compression::register),
         ("agent_conversation", agent_conversation::register),
+        ("ai_browser", ai_browser::register),
     ];
     for (name, register) in parts {
         let part = PyModule::new(py, name)?;
@@ -2406,13 +2483,13 @@ fn agent_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_submodule(&part)?;
         modules.set_item(format!("AutoCua.agent_native.{name}"), &part)?;
     }
-    // AutoCua SB's second desktop, on Windows only (cua_sandbox above).
+    // Agent screen's second desktop, on Windows only (agent_screen above).
     #[cfg(windows)]
     {
-        let part = PyModule::new(py, "cua_sandbox")?;
-        cua_sandbox::register(&part)?;
+        let part = PyModule::new(py, "agent_screen")?;
+        agent_screen::register(&part)?;
         m.add_submodule(&part)?;
-        modules.set_item("AutoCua.agent_native.cua_sandbox", &part)?;
+        modules.set_item("AutoCua.agent_native.agent_screen", &part)?;
     }
     Ok(())
 }
