@@ -394,8 +394,8 @@ fn upto_200_bytes(text: &str) -> String {
 /// alone).
 ///
 /// macOS-specific vs the Windows registry: `input`/`typewrite` carry `value`
-/// (not `text`), and `applescript` (app + value) and `drag_drop` exist here
-/// only.
+/// (not `text`), and `drag_drop` exists here only. There is no applescript
+/// tool: an AppleScript runs through `shell` (osascript), see its point 6.
 ///
 /// While the dataset recorder is on, live_tools withholds the tools a
 /// recorded run must not teach (data_extraction.OFF_TOOLS).
@@ -436,6 +436,56 @@ fn main_tools<'py>(
     };
     let actions = PyList::new(py, [
         // -- <Tool_Capability> ------------------------------------------------
+        tool("switch_app", &|| Ok(display(py, &[("id", display(py, &[("type", intern!(py, "integer").as_any())])?.as_any())])?), Desc::Constant(constant!(py, concat!(
+                "Bring an app from <switch_app> on top, by its id there ([2], [3] and on). That is all it does: it opens and closes nothing. To open an app, use `shell`.\n",
+                "    1. Example: switch_app {\"id\": 2}",
+            ))))?,
+        tool("ask_user", &|| Ok(display(py, &[("value", display(py, &[("type", intern!(py, "string").as_any())])?.as_any())])?), Desc::Constant(constant!(py, concat!(
+                "Agent screen only. Ask the user for something you need to know and cannot find out yourself. They answer in their own words. The run holds here, with no time limit, until they answer.\n",
+                "    1. The user sees `value` above the chat box and writes the answer there. Nothing runs. (To have an app of the user's on the Agent screen, or to hand them one of yours for something they do in it themselves, use app_exchange.)\n",
+                "    2. When to ask: only for what blocks <user_request> and only the user can settle. You are not a chat bot.\n",
+                "      1. Something is missing that only they know: a required field of a form, or a step, needs a detail that neither <user_request> nor the screen gives (a name, a date, a code, which of several files). Never make one up: say what is missing and where, and ask what to put. Several missing at once (three fields of one form): ask for all of them in the one question. Never ask for a password: they type it themselves, in the app you hand them with app_exchange \"send\".\n",
+                "      2. A request that can be read more than one way, when the screen cannot settle it.\n",
+                "      3. Their yes to a step that cannot be undone (delete for good, send, pay) that <user_request> does not ask for: what it asks for, you do without asking.\n",
+                "      4. Everything else you settle yourself, from the request and the screen, without asking. A field the form does not require, and that <user_request> gives nothing for: leave it empty, with no question and no guess. A choice that is yours to make (a file's name, where to save it): make it.\n",
+                "    3. Be specific: one question per call, with everything they need to answer it in one message, in the screen's own names and numbers. When you can see the likely answers, name them in the question.\n",
+                "    4. The reply is ground truth: \"User replied: ...\". It fills the gap and nothing more: go on with the same <user_request> from where you stopped. By what it says:\n",
+                "      1. To stop, or a No to a step you asked their yes for: do not do it, and end with `done`.\n",
+                "      2. To leave one thing out (leave a field empty, skip a file): leave it out and go on with the rest.\n",
+                "      3. To choose it yourself: choose. A value of your own is right only then.\n",
+                "      4. That they will do it themselves (\"leave that to me\", \"I'll fill it in\", \"let me do it\"): neither a stop nor a skip: they want the app for it. Hand it to them with app_exchange \"send\", its `value` exactly what they are to do in it, in the screen's own names (the fields to fill). After their Done the app is back: look at it again, do not redo what they did, and go on with the rest of <user_request>.\n",
+                "      5. No answer came (the reply says nobody is here to answer, or that the user sent none): do not ask again. Do what can still be done without it, and say in `done` what is missing.\n",
+                "    5. Never ask again about what is answered, nor the same thing in other words, and never a chain of guesses: when something is still open after the reply, settle it from the request and the screen, or end with `done` saying what is missing.\n",
+                "    6. A step of its own: no other action with it. Whatever else is in the same step is not run: decide it again with the answer.\n",
+                "    7. `value`: Markdown (the chat renders it), one short line: the question.\n",
+                "    8. Examples:\n",
+                "      1. ask_user {\"value\": \"You asked me to delete **the first file**. Do you mean **report.pdf**, first in the Trash, or **notes.txt**, first on the Desktop?\"}\n",
+                "      2. ask_user {\"value\": \"The form needs a **Phone number**, and your request does not give one. What should I put there?\"}\n",
+                "      3. ask_user {\"value\": \"The form needs a **Phone number** and a **Date of birth**, and your request gives neither. What should I put in each?\"}",
+            ))))?,
+        tool("app_exchange", &|| Ok(display(py, &[("action", display(py, &[("type", intern!(py, "string").as_any())])?.as_any()), ("app", display(py, &[("type", intern!(py, "string").as_any())])?.as_any()), ("value", display(py, &[("type", intern!(py, "string").as_any())])?.as_any()), ("open", display(py, &[("type", intern!(py, "string").as_any())])?.as_any())])?), Desc::Constant(constant!(py, concat!(
+                "Agent screen only. An app changes screens. You move one by `action`: \"send\" or \"take\". The user can move one too: Take back. Every move is checked, and one that fails is undone and told in the reply.\n",
+                "    1. \"send\": an app of the Agent screen goes to the user's own screen, in front, for one thing the user does in it with their own hands. They see `value` with Yes and No.\n",
+                "      1. When: (a) only the user can do it: sign in, enter a code or a password, pass a captcha, pick what is theirs to pick; (b) you are stuck: your clicks or typing change nothing in the app (a canvas that ignores your typewrite, for one), and a different way changed nothing either (keys in place of the click, typewrite in place of input): do not keep repeating it, and do not end the task over it; (c) the user said they will do it themselves, in <user_request> or in their reply to ask_user (\"leave that to me\", \"I'll fill it in\"). Not for a missing detail: when you can do the step and only do not know what to put, ask with ask_user. A password is the one exception: never ask for one, send the app. (To give back an app you took is \"send\" too, and only that: the user is not asked and does not see `value`. See 2.3.)\n",
+                "      2. Yes: the app is theirs. They do it and press Done, and the app is back on the Agent screen by itself, each window where it was. The run holds here meanwhile, with no time limit. Then look at the screen again: they changed the app. Check that it was done, do not redo what they did, and go on with the rest of <user_request>. When it was not done, send it once more, saying what is still missing; when it is still not done after that, end with `done` saying what is left.\n",
+                "      3. No, or the reply says nobody is here to answer: nothing moved. Do not ask again for the same thing: do what can still be done without it, and say in `done` what is left.\n",
+                "      4. `app`: its id in <switch_app> ([2], [3] and on; 1 is the selected app), or its name. `value`: why you ask (what stops you, or that they said they will do it), then exactly what the user is to do in it, in the screen's own names.\n",
+                "    2. \"take\": an app that is open on the user's own screen comes onto the Agent screen, for you to work in. They see `value` with Yes and No.\n",
+                "      1. When: the task needs the user's own copy of an app: Finder (it has one copy on a Mac, the user's), or an app they are signed in to. An app that is not open on their screen, open on the Agent screen yourself with `shell`.\n",
+                "      2. `app`: its name, as in the Dock. `open`: what it is to show, in a window of its own: the path of a file or a folder, or \"trash\". With \"\" the window it has in front is taken.\n",
+                "      3. Yes: the app is lent to you. Use it on the Agent screen with the screen tools, as your own apps. The loan ends in one of three ways: you send it (a lent app goes back where it was on their screen and is theirs again, with no question and no Done), the user takes it back, or the run ends (it goes back by itself).\n",
+                "      4. No: nothing moved. Do not ask again for the same thing.\n",
+                "    3. Take back: the user's own move, not an action of yours. They can take a lent app back at any moment, without asking you. It is on their own screen again and theirs, and no longer on the Agent screen. The step you sent then is not run, and its reply says which app they took back. After that:\n",
+                "      1. Look at the Agent screen again and go on with the task without that app.\n",
+                "      2. Do not use that app in any way: no screen tool and no `shell` command on it.\n",
+                "      3. Only when the task cannot go on without it, ask again with \"take\". After a No, do what can still be done and say in your answer what is left.\n",
+                "    4. `value`: Markdown (the chat renders it), one short line. `open`: \"\" for send. A step of its own: no other action with it.\n",
+                "    5. Examples:\n",
+                "      1. app_exchange {\"action\": \"take\", \"app\": \"Finder\", \"value\": \"To empty the Trash, I need Finder's Trash window on the Agent screen.\", \"open\": \"trash\"}\n",
+                "      2. app_exchange {\"action\": \"send\", \"app\": \"1\", \"value\": \"Please sign in to your account in this window, then press **Done**.\", \"open\": \"\"}\n",
+                "      3. app_exchange {\"action\": \"send\", \"app\": \"1\", \"value\": \"My typing does not go into the white **Signature** box of this form. Please sign there, then press **Done**.\", \"open\": \"\"}\n",
+                "      4. app_exchange {\"action\": \"send\", \"app\": \"Finder\", \"value\": \"Done with the Trash.\", \"open\": \"\"}",
+            ))))?,
         tool("wait", &|| Ok(display(py, &[("value", display(py, &[("type", intern!(py, "string").as_any())])?.as_any())])?), Desc::Constant(constant!(py, concat!(
                 "Pause execution to allow UI loading or to trigger a fresh screen scan.\n",
                 "    2. Example: wait {\"value\": \"2\"}",
@@ -457,7 +507,7 @@ fn main_tools<'py>(
                 "Start a sub-agent on a task. It works in parallel while you carry on. It takes the first empty slot of its type in <sub_agents>, and the result names its id. When every slot of its type is busy, nothing starts: wait for one of them to finish (agent_wait).\n",
                 "    1. `agent_type`:\n",
                 "      1. `coder_agent`: complex coding and multi-step shell work. Up to 4 at once (ids 1-4).\n",
-                "      2. `browser_agent`: acts on websites in its own Chrome browser (navigate, click, fill forms). Up to 4 at once (ids 5-8), each in a tab of its own. Its Chrome window opens in front of your screen. Check <sub_agents>: while a browser_agent reads running, never touch that window, and bring your own app forward with shell (`open -a`). It runs on the agent's own Chrome profile, not the person's browser, so the person's signed-in accounts are not there: buying and anything that needs their accounts stay with you.\n",
+                "      2. `browser_agent`: acts on websites in its own Chrome browser (navigate, click, fill forms). Up to 4 at once (ids 5-8), each in a tab of its own. Its Chrome window opens in front of your screen. Check <sub_agents>: while a browser_agent reads running, never touch that window, and bring your own app back on top with switch_app (or shell `open -a`). It runs on the agent's own Chrome profile, not the person's browser, so the person's signed-in accounts are not there: buying and anything that needs their accounts stay with you.\n",
                 "      3. `ios_agent`: works on the person's real iPhone or iPad, plugged into this Mac by cable: opens its apps, taps, types, scrolls and reads its screen. One slot: id 9 or 10, as <sub_agents> shows it. Only while it reads empty; `connecting` means the phone is still being connected.\n",
                 "      4. `android_agent`: works on the person's Android phone, plugged into this Mac by USB: opens its apps, taps, types, scrolls and reads its screen. One slot: id 9 or 10, as <sub_agents> shows it. Only while it reads empty; `connecting` means the phone is still being checked.\n",
                 "    2. `value`: the full instruction. It is all the sub-agent gets, so make it self-contained.\n",
@@ -480,7 +530,7 @@ fn main_tools<'py>(
                 "      1. Find it: `mdfind \"kMDItemContentType == 'com.apple.application-bundle'\" | grep -i spotify` lists the installed apps with that text in their name, each with its path (/Applications/Spotify.app).\n",
                 "      2. Start it by its name, the file name without .app: `open -a \"Spotify\"`\n",
                 "      3. It prints nothing when it works: wait 3 seconds for the app to load. \"Unable to find application named ...\" means the name is not exact: find it first.\n",
-                "    2. Already open, or behind another window: the same `open -a` line brings it in front. It starts no second copy.\n",
+                "    2. Already open, or behind another window: bring it on top with switch_app when it is in <switch_app>, otherwise the same `open -a` line brings it in front. It starts no second copy.\n",
                 "    3. Finder: `open ~/Downloads` opens that folder in a Finder window.\n",
                 "    4. Example:\n",
                 "      1. shell {\"value\": \"open -a \\\"Calculator\\\"\"}\n",
@@ -494,12 +544,11 @@ fn main_tools<'py>(
                 "      5. If the next screenshot shows no change, the app has nothing to press at that point (e.g., a drawing canvas): use keys or the menu instead.\n",
                 "      6. The first use may ask to let AutoCua control System Events: accept it, then rerun.\n",
                 "      7. Judge it on the next screenshot by the target itself (the piece on its new square, the field showing the value), never by a side sign such as the window title.\n",
-                "      8. Click a piece, then its square: shell {\"value\": \"osascript -l JavaScript -e 'ObjC.import(`AppKit`);ObjC.import(`CoreGraphics`);var d=$.CGMainDisplayID();ObjC.unwrap($.NSScreen.screens).forEach(function(s){var n=ObjC.unwrap(s.deviceDescription.objectForKey(`NSScreenNumber`));if($.CGDisplayIsBuiltin(n))d=n});var r=$.CGDisplayBounds(d),se=Application(`System Events`);function click(x,y){return se.click(null,{at:[Math.round(r.origin.x+x*r.size.width/1000),Math.round(r.origin.y+y*r.size.height/1000)]})}click(426,595);delay(0.5);click(427,512)'\"}",
-            ))))?,
-        tool("applescript", &|| Ok(display(py, &[("app", display(py, &[("type", intern!(py, "string").as_any())])?.as_any()), ("value", display(py, &[("type", intern!(py, "string").as_any())])?.as_any())])?), Desc::Constant(constant!(py, concat!(
-                "Run a complete AppleScript on any macOS app. Wrap in `tell application \"X\" ... end tell`. Do NOT include `activate`/`launch` - runtime handles activation. End with `return` for verification.\n",
-                "    1. Safari: use `make new tab` (never `make new document`); always `set current tab to newTab`.\n",
-                "    2. Example: applescript {\"app\": \"Safari\", \"value\": \"tell application \\\"Safari\\\"\\n  tell front window to set newTab to make new tab with properties {URL:\\\"https://youtube.com\\\"}\\n  tell front window to set current tab to newTab\\nend tell\"}",
+                "      8. Click a piece, then its square: shell {\"value\": \"osascript -l JavaScript -e 'ObjC.import(`AppKit`);ObjC.import(`CoreGraphics`);var d=$.CGMainDisplayID();ObjC.unwrap($.NSScreen.screens).forEach(function(s){var n=ObjC.unwrap(s.deviceDescription.objectForKey(`NSScreenNumber`));if($.CGDisplayIsBuiltin(n))d=n});var r=$.CGDisplayBounds(d),se=Application(`System Events`);function click(x,y){return se.click(null,{at:[Math.round(r.origin.x+x*r.size.width/1000),Math.round(r.origin.y+y*r.size.height/1000)]})}click(426,595);delay(0.5);click(427,512)'\"}\n",
+                "    6. AppleScript: `osascript -e '<script>'` runs a complete AppleScript on any macOS app.\n",
+                "      1. Wrap it in `tell application \"X\" ... end tell`, with `activate` as its first line: it starts the app when needed and brings it in front. End with `return` for verification.\n",
+                "      2. Safari: use `make new tab` (never `make new document`); always `set current tab to newTab`.\n",
+                "      3. Example: shell {\"value\": \"osascript -e 'tell application \\\"Safari\\\"\\nactivate\\ntell front window to set newTab to make new tab with properties {URL:\\\"https://youtube.com\\\"}\\ntell front window to set current tab to newTab\\nend tell'\"}",
             ))))?,
         tool("todo_list", &|| Ok(display(py, &[("value", display(py, &[("type", intern!(py, "string").as_any())])?.as_any())])?), Desc::Constant(constant!(py, "Create the ToDo task list (iteration 1 by default; you may also create/expand it later if complexity emerges). See <todo_capability>.")))?,
         tool("update_todo", &|| Ok(display(py, &[("value", display(py, &[("type", intern!(py, "string").as_any())])?.as_any())])?), Desc::Constant(constant!(py, concat!(
@@ -752,8 +801,13 @@ fn build<'py>(m: &Bound<'py, PyModule>) -> PyResult<()> {
     // The tools that act on the screen. While the main driver's scan is off
     // (the `scan` tool) they are taken out of the tool list sent to the model and
     // out of the names it may call, and they come back with scan on.
-    let screen_tools = PyTuple::new(py, [intern!(py, "left_click"), intern!(py, "right_click"), intern!(py, "input"), intern!(py, "typewrite"), intern!(py, "scroll"), intern!(py, "hotkey"), intern!(py, "screenshot"), intern!(py, "drag_drop"), intern!(py, "applescript")])?;
+    let screen_tools = PyTuple::new(py, [intern!(py, "left_click"), intern!(py, "right_click"), intern!(py, "input"), intern!(py, "typewrite"), intern!(py, "scroll"), intern!(py, "hotkey"), intern!(py, "screenshot"), intern!(py, "drag_drop"), intern!(py, "switch_app")])?;
     store(m, "SCREEN_TOOLS", screen_tools.as_any())?;
+
+    // The tools of an Agent screen run alone: in a run on your own screen the
+    // main driver takes them out of the tool list sent to the model and out of
+    // the names it may call (computer/service.rs).
+    store(m, "AGENT_SCREEN_TOOLS", PyTuple::new(py, [intern!(py, "ask_user"), intern!(py, "app_exchange")])?.as_any())?;
 
     // def _main_tools(track: dict, notes: dict = None) -> list:
     define(m, "_main_tools", wrap_pyfunction!(main_tools, m)?)?;
@@ -782,8 +836,10 @@ fn build<'py>(m: &Bound<'py, PyModule>) -> PyResult<()> {
         ("typewrite", display(py, &[("value", &empty)])?.as_any()),
         ("scroll", display(py, &[("id", &zero), ("direction", intern!(py, "down").as_any())])?.as_any()),
         ("drag_drop", display(py, &[("value", &empty)])?.as_any()),
-        ("applescript", display(py, &[("app", &empty), ("value", &empty)])?.as_any()),
         ("hotkey", display(py, &[("value", &empty)])?.as_any()),
+        ("switch_app", display(py, &[("id", &zero)])?.as_any()),
+        ("ask_user", display(py, &[("value", &empty)])?.as_any()),
+        ("app_exchange", display(py, &[("action", &empty), ("app", &empty), ("value", &empty), ("open", &empty)])?.as_any()),
         ("wait", display(py, &[("value", &empty)])?.as_any()),
         ("scan", display(py, &[("value", &empty)])?.as_any()),
         ("web", display(py, &[("value", &empty)])?.as_any()),

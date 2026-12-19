@@ -14,7 +14,7 @@
 // come in and stands on the chat box: chat_input/mode_bot.js), your messages show as the
 // normal chat's bubbles, the box carries the agent's words while a run goes (and the
 // run's tool chain, its tracking progress and its minions' bots: coder_card.js), the
-// run's CoderUse bot stands beside it (flown up from the chat box in a fresh chat), and
+// run's CoderUse bot stands beside it (in a fresh chat it comes in from its left), and
 // the answer lands in the chat's reply box, that bot beside it; it all stays: at a run's
 // end the card goes back to waiting instead of being replaced. A reopened coder chat
 // fills it with its messages and answers. The chat box's Auto / Manual pill
@@ -227,14 +227,16 @@
     // duration of a cli_await.
     var coderPinned = false;      // Coder selected?
     var awaitActive = false;      // a cli_await is in flight?
-    var heroWasVisible = false;   // was the "Made to do…" hero up before Coder hid it?
 
     // ---- the Coder terminal's own lines ----------------------------------------
     var GREETING = 'Hi! How can I help you!';
     var pendingHistory = null;    // a reopened chat's rows, waiting for its terminal (cliCoderHistory)
-    var pendingGreet = null;      // a fresh terminal whose hello waits for the bot's entrance
     var runEnded = true;          // the latest run's ending (answer / stop) is already printed
     var runChat = null;           // the chat a running command was sent in
+    // Coder mode's question to you (cliCoderAsk): the card whose run waits for your answer,
+    // and a choice's question, kept back while the pop-up shows it: it goes into the chat
+    // with your answer (askOver), as the pop-up's goes up into the ask box.
+    var askCard = null, heldAsk = '';
 
     // Your message as the chat's bubble: its text in .cc-user-text, the part that
     // scrolls once it is longer than four lines (coder_card.css).
@@ -245,13 +247,28 @@
         card.print('<div class="cc-user-text">' + esc(text) + '</div>', 'cc-user', 'html');
     }
 
-    // A fresh chat says hello on its live line, once the bot has come in (mode_bot.js; it
-    // types where you can see it).
+    // The question is over (answered, or the run stopped): a choice's question goes into the
+    // chat now, then your answer, if one came. Gives the card whose run waited for it.
+    function askOver(answer, card) {
+        var waited = askCard;
+        card = card || waited;
+        askCard = null;
+        if (card && heldAsk) card.print(heldAsk, 'cc-answer cc-fresh md', 'typehtml');
+        heldAsk = '';
+        if (card && answer) printUser(card, answer);
+        return waited;
+    }
+    // The question a run was left on (its chat's last, waiting): the last one, with no answer.
+    function leftAsk(x) {
+        var asks = (x && x.status === 'waiting' && Array.isArray(x.asks)) ? x.asks : [];
+        var a = asks[asks.length - 1];
+        return (a && a.answer_html == null && a.answer_text == null) ? a : null;
+    }
+
+    // A fresh chat says hello on its live line, written there at once (owner,
+    // 2026-12-14: "instant on code, just the bot lands").
     function greet(card) {
-        if (!card || !card.hello) return;
-        if (document.body.classList.contains('mode-intro')) { pendingGreet = card; return; }
-        pendingGreet = null;
-        card.hello(GREETING);
+        if (card && card.hello) card.hello(GREETING);
     }
 
     // The Coder card on screen: the running one, else the waiting one.
@@ -263,9 +280,9 @@
 
     // The run's answer (or why it ended): the run's bot beside the box hands over to it
     // (coder_card.js botToAnswer), the answer's own bot unseen until then. A run that
-    // never started (an error, Stop first) while the chat box's bot still waits for it:
-    // that bot flies up to the answer the same way. No bot at all: the room the box kept
-    // for one goes.
+    // never started (an error, Stop first) while the mode's bot by the left bar still
+    // waits for it: that one goes back behind the bar and the run's bot comes in beside the
+    // box the same way, then hands over. No bot at all: the room the box kept for one goes.
     function printRunAnswer(card, text, cls, mode) {
         if (card.botIn && !card.botOn() && window.modeBot && window.modeBot.ready('coder')) card.botIn();
         var bot = !!(card.botOn && card.botOn());
@@ -274,16 +291,27 @@
         else if (card.botEnd) card.botEnd();
     }
 
-    // A reopened chat: each run's request as your message and its done message as the
-    // answer under it (Markdown already rendered by markdown.py), all at once. None: hello.
+    // A reopened chat: each run's request as your message, its questions to you and your
+    // answers (Coder mode's ask_user, user_choice), and its done message as the answer
+    // under them (Markdown already rendered by markdown.py), all at once. None: hello.
+    // The question the chat's last run was left on is asked again (chat.js -> cliCoderAsk):
+    // a choice's in the pop-up, so not here; ask_user's here, the chat box open for the
+    // answer. That run has no ending of its own: the answer is the next request.
     function fillHistory(card, rows) {
         if (!card || !card.clear) return;
-        pendingGreet = null;
         card.clear();
         if (!rows || !rows.length) { greet(card); return; }
-        rows.forEach(function (x) {
+        rows.forEach(function (x, i) {
             x = x || {};
             if (x.task) printUser(card, x.task);
+            var left = i === rows.length - 1 ? leftAsk(x) : null;
+            (Array.isArray(x.asks) ? x.asks : []).forEach(function (a) {
+                if (!a || (a === left && (a.options_html || []).length)) return;
+                if (a.question_html) card.print(String(a.question_html), 'cc-answer md', 'html');
+                if (a.answer_html != null) card.print('<div class="cc-user-text">' + a.answer_html + '</div>', 'cc-user', 'html');
+                else if (a.answer_text != null) printUser(card, a.answer_text);
+            });
+            if (left) return;
             var answer = x.answer_html || x.done_html;
             var cls = 'cc-answer' + ((x.status || 'success') === 'success' ? '' : ' is-ended');
             if (answer) card.print(String(answer), cls + ' md', 'html');
@@ -348,29 +376,14 @@
             injectPanel();
             document.body.classList.add('cli-stage');
             mountIdle();
-            // The terminal IS this mode's empty state, so the "Made to do…" hero has
-            // nothing to say and would just sit behind it. Remember whether it was up,
-            // so leaving the mode restores exactly what was there — a hero already
-            // hidden by a sent task or a reopened chat must STAY hidden.
-            var hero = document.getElementById('welcomeHero');
-            heroWasVisible = !!hero && !hero.classList.contains('hidden');
-            if (window.hideWelcomeHero) window.hideWelcomeHero();
+            // "Made to do…" stays as it is: it is in every new chat (owner, 2026-12-14).
         } else {
-            pendingGreet = null;
             pendingHistory = null;        // the chat they were for is not the one open now
             unmountIdle();
             document.body.classList.remove('cli-typing');   // no prompt outside Coder
             // left Coder — but never yank the stage out from under a live run's card
             // (an empty one would just hide the chat: Computer use's coders are boxes in it)
-            if (!awaitActive || !cards.size) {
-                document.body.classList.remove('cli-stage');
-                // no terminal in this mode: the hero is the empty state again. Skipped
-                // mid-run (guarded above), and skipped when a CHAT is open (leaving
-                // Coder because a saved chat was reopened — the hero would bleed
-                // through the transparent grid over that chat's history).
-                if (heroWasVisible && !window.currentSessionId && window.showWelcomeHero) window.showWelcomeHero();
-                heroWasVisible = false;
-            }
+            if (!awaitActive || !cards.size) document.body.classList.remove('cli-stage');
         }
     }
 
@@ -397,16 +410,7 @@
             // chat was opened, ends its stage as before)
             if (!coderPinned && !awaitActive && window.subAgents) return;
             awaitActive = false;
-            if (!coderPinned) {
-                document.body.classList.remove('cli-stage');
-                // A New chat / mode switch DURING the live run deferred the hero
-                // hand-off (the un-pin branch skips it while awaitActive) — the
-                // stage is really going away now, so finish it here.
-                if (heroWasVisible && !window.currentSessionId && window.showWelcomeHero) {
-                    window.showWelcomeHero();
-                    heroWasVisible = false;
-                }
-            }
+            if (!coderPinned) document.body.classList.remove('cli-stage');
             clearTimeout(clearTimer);
             clearTimer = setTimeout(clearAll, 600);   // clear cards after the slide-down finishes
         };
@@ -457,6 +461,8 @@
         document.addEventListener('chat:new', function () {
             pendingHistory = null;                         // fresh chat — nothing to fill in
             runChat = null;
+            askCard = null;                                // a question waiting went with the old chat
+            heldAsk = '';
             boxes.clear(); boxSubagents.clear();             // the coders' boxes went with the old chat
             if (!coderPinned) {
                 // a Coder run's card still on the stage belongs to the old chat (a
@@ -479,12 +485,6 @@
             unmountIdle();
             if (c) { c.innerHTML = ''; c.classList.remove('n2', 'n3'); }
             mountIdle();                                   // brand-new bare `>_` terminal
-            // the fresh terminal IS this mode's empty state — startNewChat just
-            // showed the hero, which would bleed through the transparent panel;
-            // re-hide it (same synchronous dispatch, so it never flashes) and
-            // remember it belongs to this fresh chat if the user leaves Coder.
-            if (window.hideWelcomeHero) window.hideWelcomeHero();
-            heroWasVisible = true;
         });
         // ...and another chat opened (sub_agents.js cleared the boxes with the live turn)
         document.addEventListener('chat:opened', function () { boxes.clear(); boxSubagents.clear(); });
@@ -527,6 +527,7 @@
                 // the next run with all of it still there (it is the chat's).
                 if (coderPinned) {
                     var ended = cards.get(taskId);
+                    if (askCard && askCard === ended) askOver('');   // its question, never answered
                     // only the run your message on screen started answers here (another
                     // chat's run, or a Computer use coder, just goes back to waiting)
                     if (isCoderCard(ended) && !runEnded) printAnswer(ended, status, summary, summaryHtml);
@@ -600,6 +601,8 @@
         // in this terminal is left as it is.
         window.cliCoderHistory = function (exchanges) {
             var rows = Array.isArray(exchanges) ? exchanges : [];
+            askCard = null;                               // a question of the chat left is not this chat's
+            heldAsk = '';
             if (cards.size) {
                 // a run is going: its own chat keeps it as it is; another chat's rows
                 // wait for its end, then take a fresh terminal (demote)
@@ -614,16 +617,48 @@
             else pendingHistory = rows;
         };
 
+        // Coder mode's question (ask_user, user_choice: ui/service.py start_coder ask_coder),
+        // asked as the browser agent's are (popup.tsx showUserChoice): a choice in the pop-up
+        // above the chat box, its question kept back till it is answered; ask_user's question
+        // in the chat at once, the chat box open for the answer (chat_input.js chatAnswerOpen).
+        // Meanwhile the run's live line says it waits for your reply (coder_card.js askWait),
+        // with no time limit. `saved`: a reopened chat's run was left on it (chat.js): no run
+        // waits, the answer is the chat's next request (cliCoderSend), and ask_user's question
+        // is in the chat already (fillHistory).
+        window.cliCoderAsk = function (box) {
+            box = box || {};
+            var options = (Array.isArray(box.options) ? box.options : []).filter(function (o) { return String(o || '').trim() !== ''; });
+            var question = String(box.question || '');
+            var card = (coderPinned && !box.saved && !runEnded) ? liveCoderCard() : null;
+            askOver('');                                   // one question at a time
+            if (options.length) heldAsk = question;
+            if (card) {
+                askCard = card;
+                if (!options.length && question.trim()) card.print(question, 'cc-answer cc-fresh md', 'typehtml');
+                if (card.askWait) card.askWait(true);
+            }
+            if (window.showUserChoice) window.showUserChoice(box);
+        };
+        // Your answer, from the pop-up (popup.tsx 'userchoice:submit') or sent from the chat
+        // box (chat_input.js sendAnswer): under the question, and the run goes on.
+        function answered(text) {
+            var card = askOver(String(text || '').trim());
+            if (card && card.askWait) card.askWait(false);
+            if (card && card.toEnd) card.toEnd();
+        }
+        document.addEventListener('userchoice:submit', function (e) { if (askCard) answered((e.detail || {}).text); });
+        window.cliCoderAnswer = function (text) { if (askCard) answered(text); };
+
         // Coder: your message, the chat's next line the moment you send it
         // (chat_input.js); its run follows under it.
         window.cliCoderSend = function (text) {
             if (!coderPinned) return;
             runEnded = false;
             runChat = window.currentSessionId || null;
-            pendingGreet = null;                       // you spoke first: no hello under it
             var card = currentCard();
             if (!card) return;
             if (card.leaveTyping) card.leaveTyping();
+            askOver('', card);                         // a reopened chat's choice (cliCoderAsk): its question, then this
             if (card.print && String(text || '').trim()) printUser(card, text);
             if (card.botReserve) card.botReserve();    // room for the run's bot, before it comes
             if (card.toEnd) card.toEnd();              // the chat glides down to it
@@ -633,7 +668,7 @@
         // id now, from the backend: the run is that chat's.
         window.cliCoderStarted = function (id) {
             if (runChat == null && !runEnded && id) runChat = id;
-            // the run's bot beside the box now (from the chat box in a fresh chat), whichever
+            // the run's bot beside the box now (in a fresh chat it comes in from its left), whichever
             // comes first: this or the run's card (mountAgent)
             if (!coderPinned || runEnded) return;
             var card = liveCoderCard();
@@ -644,6 +679,7 @@
         // again at once; the run's own late end finds no card.
         window.cliCoderStop = function () {
             if (!coderPinned) return;
+            askOver('');                               // a question it waited on, never answered
             var ids = Array.from(cards.keys());
             if (!ids.length) {
                 if (runEnded) return;
@@ -667,13 +703,6 @@
             if (!manual) { if (idleCard.leaveTyping) idleCard.leaveTyping(); return; }
             var cmd = idleCard.el && idleCard.el.querySelector('.cc-cmd');
             if (idleCard.el && idleCard.el._focusPrompt && document.activeElement !== cmd) idleCard.el._focusPrompt();
-        });
-
-        // The bot's entrance is over (mode_bot.js): a fresh terminal says hello now.
-        document.addEventListener('modebot:intro-end', function () {
-            var card = pendingGreet;
-            pendingGreet = null;
-            if (card && card === idleCard && !card.el.classList.contains('cc-has-out')) greet(card);
         });
 
         // Live output from a HAND-TYPED command (service.py's _ManualTerminal). Lines

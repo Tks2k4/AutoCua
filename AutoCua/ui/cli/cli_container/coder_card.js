@@ -811,19 +811,20 @@
         // beside its tool box (container/agent/chain_bot.js; owner, 2026-10-17): outside the
         // box on its left, its top on the box's top, the place and size of an answer's bot.
         // It is in the chat's scrolling view, so it scrolls with the chat; the box makes room
-        // for it (coder_card.css). In a fresh chat the bot standing on the chat box
-        // (chat_input/mode_bot.js) flies up into this place itself, unseen here until it
-        // lands. The run's answer comes in where the box was (the box goes under it), so this
+        // for it (coder_card.css). In a fresh chat the mode's bot stands out by the left bar
+        // (chat_input/mode_bot.js): that one goes back behind the bar, and this one, unseen
+        // till then, comes in here from its left, the way that one came out. The run's
+        // answer comes in where the box was (the box goes under it), so this
         // bot is beside the answer already: it stays there while the answer fades in, then
         // the answer's own bot (its ::before, the same place and size) shows and this one
         // goes, in one frame: one bot all along.
         //   botReserve()   a task was sent: the box makes room first, so nothing is drawn over it
-        //   botIn()        the run started (or its card did): here, or on its way up
-        //   botOn()        here (or on its way)? the run's answer then waits for it
+        //   botIn()        the run started (or its card did): here, or coming in
+        //   botOn()        here (or coming in)? the run's answer then waits for it
         //   botToAnswer()  the run's answer just went in (with .cc-bot-wait)
         //   botEnd()       the run ended without an answer: it goes (or the room it was kept)
         var HAND_MS = 400;                              // the answer's fade-in (runReplyIn) and a little
-        var rbot = null, rbotState = '', rbotHand = 0, rbotTimer = null, rbotMove = null;   // state: '' | on | wait | handing
+        var rbot = null, rbotState = '', rbotHand = 0, rbotTimer = null, rbotMove = null, rbotFade = null;   // state: '' | on | wait | handing
         if (header && liveBox && !box) {
             rbot = document.createElement('div');
             rbot.className = 'cc-rbot';
@@ -840,30 +841,16 @@
             var top = liveBox.getBoundingClientRect().top - outText.getBoundingClientRect().top + outText.scrollTop - outText.clientTop;
             rbot.style.top = top + 'px';                   // not offsetTop: whole pixels, the answer's is not
         }
-        // from where the chat box's bot landed to where its place is now (it moved on the way);
-        // landed far off (its flight was cut short mid-air): it fades in at its place instead,
-        // a big move inside the chat's scrolling view would stretch what it scrolls
-        function rbotDock(from) {
+        // its move and its fade, if they still run, are over
+        function rbotStill() {
             if (rbotMove) rbotMove.cancel();
-            rbotMove = null;
-            var to = rbot.getBoundingClientRect();
-            if (reduced() || !from.height || !to.height) return;
-            var dx = Math.abs(to.left - from.left), dy = Math.abs(to.top - from.top);
-            if (dx <= 0.5 && dy <= 0.5) return;
-            if (dx > 40 || dy > 40 || Math.abs(to.height - from.height) > 10) {
-                rbotMove = rbot.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 300, easing: 'ease' });
-                return;
-            }
-            rbotMove = rbot.animate([
-                { transform: 'translate(' + (from.left - to.left) + 'px, ' + (from.top - to.top) + 'px) scale(' + (from.height / to.height) + ')' },
-                { transform: 'none' }
-            ], { duration: 1100, easing: 'cubic-bezier(0.87, 0, 0.13, 1)' });   // == chain_bot.js dock()
+            if (rbotFade) rbotFade.cancel();
+            rbotMove = rbotFade = null;
         }
         function rbotOff() {
             clearTimeout(rbotTimer); rbotTimer = null;
-            if (rbotMove) rbotMove.cancel();
-            rbotMove = null;
-            rbotHand++;                                    // a flight still on its way lands nowhere
+            rbotStill();
+            rbotHand++;                                    // a hand-over still to come brings no bot in
             rbotState = '';
             if (!rbot) return;
             rbot.classList.remove('on', 'wait', 'handing');
@@ -888,23 +875,19 @@
             if (window.modeBot && window.modeBot.ready('coder')) {
                 rbotState = 'wait';
                 rbot.classList.add('wait');
-                // while it flies, the chat may still be settling under it (its fade-in after the
-                // entrance, the stage coming back after Skills, the box making room): on to the
-                // place's new spot when such a move ends (mode_bot.js retarget)
-                var stage = document.getElementById('cliContainer');
-                var reaim = function (e) {
-                    if (mine !== rbotHand || !rbot.classList.contains('wait')) return;
-                    if (e && e.target !== stage && e.target !== liveBox && !(e.target.classList && e.target.classList.contains('cc-agent'))) return;
-                    rbotPlace();
-                    window.modeBot.retarget(rbot.getBoundingClientRect(), 0);
-                };
-                if (stage) stage.addEventListener('transitionend', reaim);
-                window.modeBot.flyTo(rbot, function (at) {
-                    if (stage) stage.removeEventListener('transitionend', reaim);
+                // the mode's bot stands out by the left bar: that one goes back behind the bar, and
+                // this one, unseen till then, comes in here, in its place, from its left, the way
+                // that one came out (mode_bot.js handOver, comeIn; owner, 2026-12-16: no flight
+                // from there over to here)
+                window.modeBot.handOver(function () {
                     if (mine !== rbotHand) return;
                     rbot.classList.remove('wait');
                     if (rbotState === 'wait') rbotState = 'on';
-                    rbotDock(at);
+                    rbotPlace();
+                    rbotStill();
+                    var came = window.modeBot.comeIn(rbot);
+                    rbotMove = came[0] || null;
+                    rbotFade = came[1] || null;
                 });
             }
         }
@@ -918,9 +901,8 @@
             var since = performance.now();
             var eyes = rbot.querySelector('.cc-rbot-eyes');
             (function hand() {
-                // still flying up, gliding on from where it landed, or blinking: it gets there,
-                // or its eyes open, first (its place is the answer's; the answer's bot shows
-                // with open eyes)
+                // not in yet, still coming in, or blinking: it gets there, or its eyes open,
+                // first (its place is the answer's; the answer's bot shows with open eyes)
                 if (rbot.classList.contains('wait') || (rbotMove && rbotMove.playState === 'running') || eyes.style.transform) {
                     rbotTimer = setTimeout(hand, 40);
                     return;
@@ -938,7 +920,7 @@
             }
             if (reduced() || rbotState === 'wait') return rbotOff();
             var mine = rbotHand;
-            if (rbotMove) rbotMove.cancel();
+            rbotStill();
             rbot.classList.add('handing');
             var out = rbotMove = rbot.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 300, easing: 'ease', fill: 'forwards' });
             out.onfinish = function () { if (mine === rbotHand) rbotOff(); };   // the room goes with it, after
@@ -1156,6 +1138,10 @@
         }
         function hasExit(obj) { return actionList(obj).some(function (a) { return a && a.type === 'exit'; }); }
         function hasMinion(obj) { return actionList(obj).some(function (a) { return a && (a.type === 'minion' || a.type === 'subagent'); }); }
+        // Coder mode's question to you (ask_user, user_choice): the coder waits for your
+        // answer, not for its model (askWait).
+        function hasAsk(obj) { return actionList(obj).some(function (a) { return a && (a.type === 'ask_user' || a.type === 'user_choice'); }); }
+        var asking = false;
 
         // ---- hand-typed terminal (Coder) ----------------------------------------
         // The `>` prompt is a real input: Enter runs the command through /api/shell-exec
@@ -1375,8 +1361,9 @@
             // Anticipate the next step once this packet's tools finish playing — but NOT after
             // a dispatched minion: the coder is blocked until that minion returns, so the chain
             // would sit on the opening beats while nothing is being asked. It stops at
-            // "dispatched subagent" and endSubagent() restarts the opening phase.
-            anticipateNext = !hasExit(obj) && !hasMinion(obj);
+            // "dispatched subagent" and endSubagent() restarts the opening phase. Nor after a
+            // question to you: your answer restarts it (askWait).
+            anticipateNext = !hasExit(obj) && !hasMinion(obj) && !hasAsk(obj);
             playTools();   // covers a packet with no chain tools — hand straight to the next opening
         }
         // made again for each run (begin): a run stopped mid-packet must not leave half
@@ -1711,7 +1698,7 @@
                 clearTimeout(openTimer); openTimer = null;
                 clearTimeout(toolTimer); toolTimer = null;
                 toolQ.length = 0; openNext = null; thinkingStep = null;
-                anticipateNext = receivedEarly = fastOpening = openingDone = false;
+                anticipateNext = receivedEarly = fastOpening = openingDone = asking = false;
                 if (box) return;           // the coder box keeps what it shows while it closes
                 if (actionChain) actionChain.dispose();
                 if (tracker) tracker.dispose();
@@ -1746,12 +1733,29 @@
             print: function (text, cls, mode) { outStream.push(text, cls, mode, (mode === 'html' || mode === 'typehtml') ? text : null); outStream.settle(); markOut(); },
             // the chat glides to its end (your message just went in)
             toEnd: function () { outStream.toEnd(); },
-            // Coder: a new chat's hello, typed on the live line (it shows there until the
-            // chat has a line of its own; coder_card.css).
+            // Coder: the run waits for your answer to its question (cli_stage.js cliCoderAsk),
+            // with no time limit: its live line says so, typed in and shimmering, as the
+            // browser agent's bubble does, and no opening phase plays meanwhile (the coder asks
+            // its model nothing till the answer is in). Off, answered: the next step's opening.
+            askWait: function (on) {
+                stopFunLines();
+                if (on) {
+                    asking = true;
+                    anticipateNext = false;
+                    if (thinkStream) { thinkStream.reset(); thinkStream.push('Waiting for reply'); }
+                    return;
+                }
+                if (!asking) return;
+                asking = false;
+                if (thinkStream) thinkStream.reset();
+                startOpening();
+            },
+            // Coder: a new chat's hello, written whole on the live line at once (it shows
+            // there until the chat has a line of its own; coder_card.css).
             hello: function (t) {
                 if (!thinkStream) return;
                 thinkStream.clear();
-                thinkStream.push(String(t || ''));
+                thinkStream.push(String(t || ''), '', 'instant');
                 thinkStream.settle();
             },
             // An empty terminal (a reopened chat's, before its rows).

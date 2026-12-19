@@ -4,11 +4,10 @@ the person keeps the main screen, the pointer and the keyboard.
 This file only makes the Agent screen and keeps it. The Agent screen is
 Mac_CUA.rs beside this file, one program: this file starts it once, in its
 --serve mode, starts an app on it (`launch`), says which apps are open on it
-(`opened`), gives its pictures (`picture`, `shot`, `watch` for the live view
-in the app's screen box and `film` for the app's big live view, with the
-agent's mouse drawn into those two) and passes an order on to it (`ask`). The
-main screen stays the default: nothing here runs unless a run was asked for
-the Agent screen.
+(`opened`), gives its pictures (`picture`, `shot`, and `film` for the app's
+big live view, with the agent's mouse drawn into it) and passes an order on to
+it (`ask`). The main screen stays the default: nothing here runs unless a run
+was asked for the Agent screen.
 
 What a tool does on the Agent screen is not here: as on Windows, each tool
 does it in its own file, under its check for an Agent screen run
@@ -20,12 +19,15 @@ The program is built with rustc when it is missing or older than Mac_CUA.rs
 (about 2 seconds). It ends when this app ends, with every app it started on
 the Agent screen.
 
+One more program is built and started here the same way: done_bar.rs, the
+"Click when done" button on the person's own screen while an app of the Agent
+screen is with them (`DoneBar`, for the agent's app_exchange).
+
 Two runs of the same program file at once get no pictures (Mac_CUA.rs says
 why), so the app holds one AgentScreen and every tool shares it.
 """
 
 import atexit
-import base64
 import io
 import math
 import os
@@ -42,6 +44,9 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter
 _HERE = Path(__file__).resolve().parent
 _SOURCE = _HERE / "Mac_CUA.rs"
 _PROGRAM = _HERE / "build" / "Mac_CUA"
+_BAR_SOURCE = _HERE / "done_bar.rs"
+_BAR_PROGRAM = _HERE / "build" / "done_bar"
+_bar_build = threading.Lock()        # one build of the button at a time
 
 # Seconds the start and a `run` may take before they count as lost. `run`
 # waits for the app's first window inside the program (up to 10 s there).
@@ -49,18 +54,8 @@ _PROGRAM = _HERE / "build" / "Mac_CUA"
 _START_WAIT = 20
 _RUN_WAIT = 40
 _APPS_WAIT = 5
+_EXCHANGE_WAIT = 40      # send, back, take: each window is put, looked for in macOS's list, and put again (Mac_CUA.rs)
 _FIRST_PICTURE_WAIT = 5
-
-# The live view: a picture for the app's screen box is made no wider or higher
-# than _LIVE_EDGE pixels, at this JPEG quality, and two of them are at least
-# _LIVE_PAUSE seconds apart. Kept small on purpose: a picture reaches the app's
-# window as one script on the one stream that carries every update of the UI
-# (ui/service.py, DesktopWindow), and the page runs them in order. At full
-# size (270 KB of script each, 4 a second while an app opens) the tool chain
-# waited behind them and the UI stuttered (seen by the owner, 2026-11-28).
-_LIVE_EDGE = 960
-_LIVE_QUALITY = 70
-_LIVE_PAUSE = 0.4
 
 # The film: the Agent screen for the app's big live view (ui/service.py,
 # /api/agent_screen/live). Its pictures go out on a request of their own, not on
@@ -76,9 +71,9 @@ _FILM_QUALITY = 72
 
 # The agent's mouse, as on Windows: this part is a copy of agent_screen/windows/service.py.
 # macOS has one real pointer and it stays with you, on your screen, so this one
-# is only drawn, into the pictures of the two live views (the screen box and the
-# film): never into the model's picture (picture, shot) and never into the
-# scan. It is on show from the start, in the middle of the display. A click
+# is only drawn, into the film's pictures: never into the model's picture
+# (picture, shot) and never into the scan, so not into the app's screen box
+# either. It is on show from the start, in the middle of the display. A click
 # sends it to its point: it travels there in _MOUSE_TRAVEL seconds on the
 # browser agent's curve (`.AutoCua-cursor` in browser/connector/glow/glow.css,
 # cubic-bezier(0.22, 0.61, 0.36, 1): fast away, slow to land), then it presses:
@@ -94,8 +89,7 @@ _MOUSE_PACE = 1.0 / 60.0
 
 # Around the arrow: a soft violet glow round its whole shape that pulses lightly
 # in the film, the line kept sharp and the inside dark, so it stands out on any
-# app. The screen box gets a picture only when something changed, so there the
-# glow stays at its full light.
+# app.
 _GLOW_RGB = (167, 139, 250)
 _GLOW_RADIUS = 0.14      # the blur, as a part of the arrow picture's side
 _GLOW_STRENGTH = 1.7     # how dense the light is next to the arrow (1: as the blur leaves it)
@@ -347,23 +341,86 @@ def _arrow(scale, zoom=1.0):
     return _ARROWS[side, zoom]
 
 
-def _build():
+def _build(source=_SOURCE, program=_PROGRAM, what="the Agent screen"):
     """The program, built when it is missing or older than its source."""
-    if _PROGRAM.exists() and _PROGRAM.stat().st_mtime >= _SOURCE.stat().st_mtime:
+    if program.exists() and program.stat().st_mtime >= source.stat().st_mtime:
         return
     rustc = shutil.which("rustc") or str(Path.home() / ".cargo" / "bin" / "rustc")
     if not Path(rustc).exists():
-        raise AgentScreenError("the Agent screen is not built and rustc was not found to build it")
-    _PROGRAM.parent.mkdir(exist_ok=True)
-    built = subprocess.run([rustc, "--edition", "2021", "-O", str(_SOURCE), "-o", str(_PROGRAM)],
+        raise AgentScreenError(f"{what} is not built and rustc was not found to build it")
+    program.parent.mkdir(exist_ok=True)
+    built = subprocess.run([rustc, "--edition", "2021", "-O", str(source), "-o", str(program)],
                            capture_output=True, text=True)
     if built.returncode != 0:
-        raise AgentScreenError(f"the Agent screen did not build: {built.stderr.strip()[-400:]}")
+        raise AgentScreenError(f"{what} did not build: {built.stderr.strip()[-400:]}")
+
+
+def prepare_done_bar():
+    """The button's program (done_bar.rs) is built now when it is missing or
+    older than its source, about half a second, so that `DoneBar` is up at
+    once when it is asked for. Gives whether it is there."""
+    try:
+        with _bar_build:
+            _build(_BAR_SOURCE, _BAR_PROGRAM, "the Done button")
+        return True
+    except (AgentScreenError, OSError):
+        return False
+
+
+class DoneBar:
+    """ "Click when done", the button on the person's own screen while an app
+    of the Agent screen is with them (the agent's app_exchange,
+    mac/controller/view.py): a small white button at the bottom middle of the
+    screen `point` is on, above the Dock and every window. It is done_bar.rs
+    beside this file, a program of its own, started here and ended by
+    `close`. `on_click` is called once, on a thread of this object's, when
+    the person clicks it; the program has ended by then. `point` is counted as
+    the window list counts (from the main screen's top left, y downwards).
+    AgentScreenError when the program is not there and cannot be built, or
+    does not start."""
+
+    def __init__(self, point, on_click):
+        if not prepare_done_bar():
+            raise AgentScreenError("the Done button is not built and could not be built")
+        try:
+            # A session of its own: Ctrl+C in a terminal run reaches the agent alone, which then
+            # closes it. --parent makes it leave by itself when this process dies without that.
+            self._program = subprocess.Popen(
+                [str(_BAR_PROGRAM), "--parent", str(os.getpid()), "--at", f"{float(point[0])},{float(point[1])}"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                start_new_session=True)
+        except OSError as error:
+            raise AgentScreenError(f"the Done button did not start: {error}") from error
+        threading.Thread(target=self._read, args=(on_click,), name="done-bar", daemon=True).start()
+
+    def _read(self, on_click):
+        """The one line the program writes is "done", at the click."""
+        try:
+            said = self._program.stdout.readline()
+        except (OSError, ValueError):
+            return
+        if said.strip() == b"done":
+            on_click()
+
+    def close(self):
+        """The button is taken down. Safe after its click, and twice."""
+        program = self._program
+        if program.poll() is None:
+            program.terminate()               # its window goes with the process
+            try:
+                program.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                program.kill()
+                program.wait(timeout=2)
+        try:
+            program.stdout.close()
+        except OSError:
+            pass
 
 
 class AgentScreen:
     """The Agent screen: its start, the apps on it, its pictures, the pipe
-    an order goes over, and the agent's mouse in its live views."""
+    an order goes over, and the agent's mouse in its film."""
 
     def __init__(self):
         _build()
@@ -373,11 +430,11 @@ class AgentScreen:
         self._answers = queue.Queue() # the answers to the orders, in order
         self._placed = threading.Event()
         self._order = threading.Lock()  # one order at a time: an answer belongs to the order before it
-        self._show = None             # the live view: what takes each new picture, or None
-        self._new = threading.Event() # a picture came, or the mouse moved, that the live view has not shown
         self._came = threading.Condition()  # a picture came, or the mouse was sent somewhere: told to all who watch
         self._watchers = 0            # how many watch the film now
         self._apps = []               # (name, process id) of every app started here, in the order they came
+        self._groups = None           # the file of the shell commands' process groups the program was told (see `own`)
+        self._lent = set()            # process ids of the person's apps lent to the agent (see `lend`)
         self._pace = threading.Lock() # the count above and the pace told to the program change together
         # The agent's mouse: the point of the display it is at, or goes to, in the points all screens share.
         # None until the display has its place; then in the middle.
@@ -389,7 +446,6 @@ class AgentScreen:
                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         threading.Thread(target=self._read, daemon=True).start()
         threading.Thread(target=self._listen, daemon=True).start()
-        threading.Thread(target=self._live, daemon=True).start()
         if not self._placed.wait(_START_WAIT):
             why = " ".join(self._said[-3:]) or "it said nothing"
             self.stop()
@@ -413,7 +469,6 @@ class AgentScreen:
                 break
             if kind == "frame":
                 self._frame = data
-                self._new.set()
                 with self._came:
                     self._came.notify_all()
             elif kind == "answer":
@@ -433,49 +488,6 @@ class AgentScreen:
         for line in self._program.stderr:
             self._said.append(line.decode("utf-8", "replace").strip())
             del self._said[:-20]
-
-    def _live(self):
-        """The live view: each new picture goes to whoever watches, as the
-        base64 JPEG the app's screen box takes, with the agent's mouse drawn
-        into it; a picture also goes when only the mouse moved. Its pictures
-        are too far apart to show the mouse on its way, so while it travels or
-        presses none goes, and the next one shows it where it came to rest.
-        Only the newest is sent: one that came while another was on its way is
-        skipped, so the view can fall behind by a picture but never queues
-        them up. A new watcher gets the newest picture also when the one
-        before it was shown that one already: the display may stand still for
-        a long while (the next run's screen box stayed empty until its first
-        click, seen 2026-11-29)."""
-        shown = to = drawn = None
-        while self.alive():
-            self._new.wait(1.0)
-            self._new.clear()
-            frame, show = self._frame, self._show
-            at, zoom, moves = self._mouse()
-            if moves:
-                self._new.set()   # looked at again in a moment
-                time.sleep(_MOUSE_PACE)
-                continue
-            if show is None or frame is None or (frame is shown and show is to and drawn == (at, zoom)):
-                continue
-            shown, to, drawn = frame, show, (at, zoom)
-            try:
-                picture = _fit(_picture(frame), _LIVE_EDGE)
-                try:
-                    self._draw_mouse(picture, at, zoom, 1.0, picture.width / self.place[2])
-                except Exception:
-                    pass  # a mouse that cannot be drawn must not cost the view
-                show(base64.b64encode(_jpeg(picture, _LIVE_QUALITY)).decode("ascii"))
-            except Exception:
-                pass  # a picture that could not be shown: the next one is tried
-            time.sleep(_LIVE_PAUSE)
-
-    def watch(self, show):
-        """Turn the live view on: `show` gets every new picture of the Agent
-        screen as a base64 JPEG, the newest one right away. None turns it
-        off."""
-        self._show = show
-        self._new.set()
 
     def _watched(self, by):
         """One more (or one fewer) watches the film. From the first one on the
@@ -537,22 +549,35 @@ class AgentScreen:
         finally:
             self._watched(-1)
 
-    def mouse_to(self, x, y):
+    def mouse_to(self, x, y, press=True):
         """Send the agent's mouse to a point of the display (the points all
         screens share, as a scan gives them) and press it there, for a click:
-        the live views show it travel there and go down. Gives the seconds
+        the film shows it travel there and go down. Gives the seconds
         until the click may go out, for the click to wait: then the arrow is
         down. It takes them whether anybody watches or not. Once the click is
-        done (or did not happen), mouse_up() lets the arrow come up again."""
+        done (or did not happen), mouse_up() lets the arrow come up again.
+        With `press` False it only travels there, for a scroll: the seconds
+        are until it is there, and it needs no mouse_up()."""
         with self._came:
             at, _, _ = self._mouse()
             now = time.monotonic()
             self._travel = (at, now) if at is not None else None
             self._pointer = (float(x), float(y))
-            self._down, self._up = now + _MOUSE_TRAVEL, None
+            self._down, self._up = (now + _MOUSE_TRAVEL if press else None), None
             self._came.notify_all()
-        self._new.set()
-        return _MOUSE_TRAVEL + _MOUSE_PRESS
+        return _MOUSE_TRAVEL + (_MOUSE_PRESS if press else 0.0)
+
+    def mouse_drag_to(self, x, y):
+        """Send the agent's mouse, pressed by mouse_to(), on to another point
+        with the press held, for a drag: the film shows it travel there
+        down. Gives the seconds until it is there. mouse_up() lets it come up
+        again."""
+        with self._came:
+            at, _, _ = self._mouse()
+            self._travel = (at, time.monotonic()) if at is not None else None
+            self._pointer = (float(x), float(y))
+            self._came.notify_all()
+        return _MOUSE_TRAVEL
 
     def mouse_up(self):
         """The click is done, or did not happen: the agent's mouse comes up
@@ -563,7 +588,6 @@ class AgentScreen:
                 self._up = now if now >= self._down else None
                 self._down = None
                 self._came.notify_all()
-        self._new.set()
 
     def _mouse(self):
         """The agent's mouse at this moment: the point of the display its tip
@@ -640,16 +664,120 @@ class AgentScreen:
             self._apps.append((Path(str(app)).name.removesuffix(".app") or str(app), pid))
         return pid
 
+    def open(self, app=None, bundle=None, files=(), links=(), words=(), new_copy=False, text=False):
+        """Open files and links with an app on the Agent screen (the order
+        `open` of Mac_CUA.rs). The app is given by its name or the path of
+        its .app, by its bundle id, or as the one that edits plain text
+        (`text`); with none of the three it is the app macOS opens the first
+        file or link with. An app that runs there already takes them and
+        gets no second copy, unless `new_copy`. `words` go to the app's
+        start. Gives the app's process id and its name."""
+        def field(letter, value):
+            return f"{letter}={str(value).encode('utf-8', 'replace').hex()}"
+        fields = ([field("a", app)] if app else []) + ([field("b", bundle)] if bundle else [])
+        fields += [field("f", one) for one in files] + [field("u", one) for one in links]
+        fields += [field("w", one) for one in words]
+        fields += (["t=1"] if text else []) + (["n=1"] if new_copy else [])
+        answer = self.ask("open " + " ".join(fields), _RUN_WAIT).split(None, 2)
+        pid, name = int(answer[1]), (answer[2] if len(answer) > 2 else "")
+        if all(pid != known for _, known in self._apps):
+            self._apps.append((name or Path(str(app or "")).name.removesuffix(".app"), pid))
+        return pid, name
+
+    def own(self, groups):
+        """Tell the program the file the shell tool writes the process group
+        of each of its commands to (the order `groups` of Mac_CUA.rs). What
+        such a command starts by itself (a program run by its path, a window
+        a script makes) is then the agent's too: its windows are moved onto
+        the Agent screen and it ends with it. The program is told once and
+        reads the file as it grows."""
+        groups = str(groups)
+        if self._groups != groups:
+            self.ask("groups " + groups.encode("utf-8", "replace").hex(), _APPS_WAIT)
+            self._groups = groups
+
+    def others(self, pid):
+        """The copies of an app of the Agent screen (by its process id there)
+        that run and are not the agent's: the person's own. The program gives
+        their process ids (the order `copies` of Mac_CUA.rs). A script that
+        names the app cannot say which copy it means, so the shell tool runs
+        none for it while there is one (mac/controller/tool/shell.rs)."""
+        return [int(other) for other in self.ask(f"copies {int(pid)}", _APPS_WAIT).split()[1:]]
+
     def pids(self):
-        """The process ids of the apps started on the Agent screen that still
-        run: the only processes the scan of it reads (mac/tree/element.py).
-        The program gives them. It knows an app by its id and the moment it
+        """The process ids of the agent's apps on the Agent screen that still
+        run: the only processes the scan of it reads (mac/tree/element.py),
+        and the only ones the screen tools act on there. Those started on it,
+        which the program gives (it knows an app by its id and the moment it
         was born, so a later process that macOS gave an ended app's id is not
-        one of them."""
+        one of them), and the person's apps lent to the agent (`lend`)."""
         try:
-            return {int(pid) for pid in self.ask("apps", _APPS_WAIT).split()[1:]}
+            return {int(pid) for pid in self.ask("apps", _APPS_WAIT).split()[1:]} | self.lent()
         except AgentScreenError:
             return set()  # it has ended, its apps with it, or it does not answer: no app is read
+
+    def hold(self):
+        """An app of the person's opens a file or a folder for the agent (its
+        app_exchange take, mac/controller/view.py): the program leaves the
+        windows of the person's apps on the Agent screen alone until `lend`,
+        so what opens there is not sent back first (the order `hold`)."""
+        self.ask("hold", _APPS_WAIT)
+
+    def lend(self):
+        """That has opened: the person's apps with a window on the
+        Agent screen now are lent to the agent, in place of those lent before
+        (the order `lend`). Their windows there stay there, and `pids` gives
+        them with the agent's own apps. Gives their process ids."""
+        self._lent = {int(pid) for pid in self.ask("lend", _APPS_WAIT).split()[1:]}
+        return set(self._lent)
+
+    def give_back(self):
+        """Every loan ends (the order `give_back`): the program puts the lent
+        windows back on the person's screen, where they were."""
+        self._lent = set()
+        self.ask("give_back", _APPS_WAIT)
+
+    def send(self, pid):
+        """An app of the Agent screen goes to the person's screen with every
+        window it has there (the order `send`, for the agent's app_exchange,
+        mac/controller/view.py). One the agent started is theirs to work in
+        until `back`: gives "sent". One of theirs that was lent goes back where
+        it was and is lent no longer: gives "returned". The program checks
+        each window by macOS's own list; one that will not go is put back, and
+        the reason comes as AgentScreenError."""
+        kind = (self.ask(f"send {int(pid)}", _EXCHANGE_WAIT).split() or [""])[0]
+        if kind == "returned":
+            self._lent.discard(int(pid))
+        return kind
+
+    def back(self, pid):
+        """The app that was sent comes back onto the Agent screen, each window
+        where it was (the order `back`). Gives how many windows came; None
+        when the app has ended meanwhile."""
+        words = self.ask(f"back {int(pid)}", _EXCHANGE_WAIT).split()
+        if words[1:2] == ["gone"]:
+            return None
+        return int(words[1]) if len(words) > 1 and words[1].isdigit() else 0
+
+    def take(self, window):
+        """A window of an app of the person's, by its id in macOS's list, comes
+        onto the Agent screen, and its app is lent to the agent as `lend`
+        lends (the order `take`). Gives the lent apps' process ids."""
+        self._lent = {int(pid) for pid in self.ask(f"take {int(window)}", _EXCHANGE_WAIT).split()[1:]}
+        return set(self._lent)
+
+    def lent(self):
+        """The process ids of the person's apps lent to the agent that still run."""
+        here = set()
+        for pid in self._lent:
+            try:
+                os.kill(pid, 0)  # sends nothing: only asks whether the process is there
+            except ProcessLookupError:
+                continue         # it has ended
+            except OSError:
+                pass             # it is there, and not this user's to signal
+            here.add(pid)
+        return here
 
     def opened(self):
         """What is open on the Agent screen: the names of the apps started
@@ -683,7 +811,6 @@ class AgentScreen:
 
     def stop(self):
         """End the Agent screen and every app on it."""
-        self._show = None
         try:
             self._program.stdin.close()
             self._program.wait(timeout=10)

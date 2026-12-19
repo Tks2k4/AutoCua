@@ -435,7 +435,8 @@ def run_agent(mode, provider, model, task=None, os=None,
               device=None, ios_version=None, sim_device=None, app_build=None,
               android_version=None,
               save_conversation=False, external_terminal=False,
-              extra_tasks=None, devices=None, ui=False, **agent_kwargs):
+              extra_tasks=None, devices=None, ui=False, thinking=None,
+              **agent_kwargs):
     """Create the AgentService for mode/os, run the task, return its response dict.
 
     ui: True opens the desktop app (AutoCua/ui) instead of running
@@ -487,6 +488,12 @@ def run_agent(mode, provider, model, task=None, os=None,
     For "mobile use, ios" and "mobile use, android" the device connection is
     opened first and always closed when the agent terminates (success, error,
     or Ctrl+C), and so are a simulator or an emulator the run started.
+
+    thinking: how hard the model thinks, one of its levels in
+    AutoCua/llm_provider/thinking.json (for example "low", "high", "max", or
+    "off" where it can stop thinking). Left out, every model runs on its
+    lowest level that thinks; the same goes for any other model the run uses.
+    A level the model does not list is a ValueError that names its levels.
     """
     if task is None and devices is None:
         # task has a default only so devices={...} can stand in for it.
@@ -495,6 +502,11 @@ def run_agent(mode, provider, model, task=None, os=None,
         from AutoCua.ui.service import main as launch_ui
         launch_ui()
         return {"status": "success", "message": "desktop app closed"}
+
+    # The run's thinking level, before any agent starts: the agents (and their
+    # own processes) read it when they first load their model.
+    from AutoCua.llm_provider.llm_manager import set_thinking
+    set_thinking(provider, model, thinking)
 
     kind, mobile_os = _parse_mode(mode, os)
 
@@ -701,6 +713,44 @@ def run_agent(mode, provider, model, task=None, os=None,
         if agent_glow is not None:
             agent_glow.start()
         agent = AgentService(**_supported_kwargs(AgentService, kwargs))
+        # The Mac's Agent screen: app_exchange asks Yes or No on this terminal
+        # (mac/controller/view.py). With no terminal to ask on, nobody can
+        # answer, and the tool says so to the agent. ask_user's question is
+        # asked in the app only, as the browser agent's ask_user: not here.
+        if kind == "computer" and on_agent_screen and sys.platform == "darwin":
+            from AutoCua.utils import consent
+            if consent.can_ask():
+                def ask_here(tool, question, options, command="", done=None):
+                    if tool == "app_exchange":     # an app changes screens: Yes or No, then Done
+                        if list(options) == ["Done"]:
+                            # Done is Enter here, or a click on "Click when done", the button on their
+                            # screen (`done`, agent_screen/mac/done_bar.rs). No time limit. The terminal is
+                            # only looked at, never read ahead, so no key is taken from a later question.
+                            import select
+                            import termios
+                            from os import read     # `os` in here is run_agent's own argument
+                            keys = sys.stdin.fileno()
+                            try:
+                                termios.tcflush(keys, termios.TCIFLUSH)     # keys pressed before it was asked
+                            except Exception:
+                                pass
+                            sys.stdout.write("    It is on your screen now. Click \"Click when done\" there, or "
+                                             "press Enter here, when you are done with it: ")
+                            sys.stdout.flush()
+                            while True:
+                                if done is not None and done.is_set():
+                                    sys.stdout.write("\n")
+                                    break
+                                if select.select([keys], [], [], 0.05)[0]:
+                                    read(keys, 1024)
+                                    break
+                            return (1, "Done")
+                        print("\n🔁 The agent asks to exchange an app with your screen:")
+                        print(f"    {question}")
+                        yes = consent.ask("    Allow it? [y/N] ") in ("y", "yes")
+                        return (1, "Yes") if yes else (2, "No")
+                    return "nobody"      # ask_user's question: the app's chat box only
+                agent.controller.ask = ask_here
         if sim_window is not None and emulator is not None:
             # The agent's scanner is up, and with it the preview stream.
             from AutoCua.utils.sim_view import show_phones

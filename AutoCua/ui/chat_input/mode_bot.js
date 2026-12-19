@@ -1,53 +1,57 @@
 // =====================================================================
 // The mode's bot when a mode is picked (mode_bot.css): Computer use, Browser,
 // Mobile use and Coder, each its own (ui/bots/<bot>*.webp; Coder's is
-// the CoderUse bot). It comes in big in the middle of the frame like the
-// splash's hero (intro_animation.tsx): it fades in, grows from 0.85x out
-// of a 6px blur, wakes and blinks; the welcome words (Coder: its chat)
-// wait meanwhile. Then, in a fresh chat (nothing sent yet), it shrinks onto
-// the chat box and stands there, its waist on the box's top edge,
-// blinking now and then (bot_blink.js). In a chat with turns it fades away
-// instead. When that chat's run starts it goes over to the run's bot's place
-// itself and is the run's bot there (chain_bot.js; Coder: beside its
-// terminal box, cli_container/coder_card.js). Any other task sent, New chat
-// or opening a saved chat takes it away. It fires 'modebot:intro-end' when
-// its entrance is over (on the chat box, on its way over, or going).
-// Its place is in the chat box's column.
+// the CoderUse bot). It peeks out from behind the left bar: it slides out
+// till half of it shows past the bar's right edge, its waist level with the
+// chat box's top edge, and wakes and blinks as the splash's hero does
+// (intro_animation.tsx). A new chat has its mode's bot out without a pick
+// (Computer use's: a new chat starts on it), when the app has started and
+// after New chat. In a fresh chat (nothing sent yet) it stays there,
+// blinking now and then (bot_blink.js), and slides with the bar's edge when
+// the bar collapses (mode_bot.css). In a chat with turns it goes back behind
+// the bar instead. Another mode picked: it goes back behind the bar and that
+// mode's bot comes out. When its chat's run starts it goes back behind the bar
+// too, and the run's bot comes in at its own place the way this one came out,
+// from its left, small (chain_bot.js; Coder: beside its terminal box,
+// cli_container/coder_card.js): no move from here over to there. Any other
+// task sent or opening a saved chat sends it back behind the bar.
+// It fires 'modebot:out' (detail {kind}) as a bot starts out from behind
+// the bar: a mode picked waves then (chat_input.tsx).
 //   window.modeBot.enter(kind)   a mode was picked: 'computer', 'browser', 'mobile', 'coder'
 //   window.modeBot.hide()        away (a task sent, a chat opened)
 //   window.modeBot.ready(kind)   a fresh chat's bot, as kind's?
-//   window.modeBot.flyTo(to, done)  then over to to's place (chain_bot.js)
-//   window.modeBot.retarget(rect, by)  the run ended on the way: on to its place's new spot
-//   window.modeBot.drop()        its run does not start: away (not mid-flight)
+//   window.modeBot.handOver(done, after)  its chat's run started: back behind the bar,
+//                                and done() brings the run's bot in (chain_bot.js)
+//   window.modeBot.comeIn(el)    a bot's way in, from its left: the run's bot's too
+//   window.modeBot.drop()        its run does not start: away
 // =====================================================================
 (function () {
     'use strict';
 
     // Each mode's bot and the rows under its sweater's hem, of the images' 1224
-    // (its waist stands on the chat box's top edge; == the screen stage's numbers).
+    // (its waist is level with the chat box's top edge; == the screen stage's numbers).
     var BOTS = {
         computer: { img: 'computeruse', hem: 65 },
         browser: { img: 'webuse', hem: 44 },
         mobile: { img: 'mobileuse', hem: 70 },
         coder: { img: 'coderuse', hem: 70 }
     };
-    // The splash's hero entrance (intro_animation.tsx), then onto the chat box.
-    var FADE = 350, GROW = 1000;               // fades in; 0.85x -> 1x, blur 6px -> 0
-    var WAKE_AT = 320, WAKE = 600;             // the eyes open
+    var OUT = 700;                             // out from behind the bar, till half shows
+    var BACK = 450;                            // back behind it
+    var FADE = 250;                            // in as it starts out, away as it ends back
+    var WAKE_AT = 320, WAKE = 600;             // the eyes open (the splash's hero's)
     var BLINK_AT = 1120, BLINK = 300;          // and blink
-    var SETTLE_AT = 1500, SETTLE = 1100;       // then onto the chat box
-    var LEAVE = 500;                           // or away: it fades out
-    var FLY = 1100;                            // over to the run's bot's place (== chain_bot.js DOCK)
-    var BIG = 0.4;                             // its height while it comes in, of the frame's
+    var REST_AT = 1500;                        // then it stays (a fresh chat) or goes back
+    var HIDDEN = 'translateX(-50%)';           // all of it behind the bar's edge
     var EASE_SETTLE = 'cubic-bezier(0.16, 1, 0.3, 1)';
-    var EASE_EXPO = 'cubic-bezier(0.87, 0, 0.13, 1)';
+    var EASE_IN = 'cubic-bezier(0.32, 0, 0.67, 0)';
     var EASE_OUT = 'cubic-bezier(0.33, 1, 0.68, 1)';
 
-    var anims = [], timer = null, leaving = false, glide = null, flight = null;
+    var anims = [], timer = null, leaving = false, glide = null;
     var lastMode = '';                         // the picker's mode (picked or set), to tell a re-pick
-    var stay = false;                          // its chat is fresh: it stays (on the chat box)
-    var handing = null;                        // while it flies over: the run's bot's take-over
-    var aim = null, flew = 0;                  // where it flies to, and since when
+    var stay = false;                          // its chat is fresh: it stays out
+    var handing = null;                        // its run started: the run's bot's way in, not called yet
+    var next = null;                           // a mode picked while a bot goes back: out next
 
     function reduced() {
         return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
@@ -67,48 +71,41 @@
         return { host: host, bot: bot, body: bot.querySelector('.mb-bot-body'), eyes: bot.querySelector('.mb-eyes') };
     }
 
-    // Its place: in the chat box's column (chat_input.tsx), just above the
-    // "Agent running..." strip. Not in the frame: the
-    // frame clips what leaves it.
+    // Its place: a layer of its own over the page (mode_bot.css), in front of
+    // the frame and the chat box, under the left bar.
     function parts() {
         var p = find();
         if (p) return p;
-        var box = document.querySelector('#chatWrapper .input-area-wrapper');
-        if (!box) return null;
         var host = document.createElement('div');
         host.id = 'modeBot';
         host.setAttribute('aria-hidden', 'true');
         host.innerHTML = '<div class="mb-bot"><div class="mb-bot-body">' +
             '<img alt=""><img class="mb-eyes" alt=""><img alt="">' +
             '</div></div>';
-        var strip = document.getElementById('agentResponseStrip');
-        box.parentNode.insertBefore(host, (strip && strip.parentNode === box.parentNode) ? strip : box);
-        window.addEventListener('resize', function () {
-            var q = find();
-            if (q && q.bot.style.transform && !q.bot.classList.contains('settled')) hold(q);   // the middle moved
-        });
+        document.body.appendChild(host);
+        window.addEventListener('resize', function () { place(find()); });
         return find();
+    }
+
+    // Its waist level with the chat box's top edge, where it stood on the box
+    // before: the top of the box's column (the strip over the text box), 2px
+    // in. Measured when it comes out and when the window is resized.
+    function place(p) {
+        if (!p || !p.host.classList.contains('on') || handing) return;
+        var strip = document.getElementById('agentResponseStrip');
+        var edge = (strip && strip.getClientRects().length) ? strip
+            : document.querySelector('#chatWrapper .input-area-wrapper');
+        if (!edge) return;
+        var h = p.host.offsetHeight;
+        var hem = h * (parseFloat(p.host.style.getPropertyValue('--mb-hem')) || 65) / 1224;
+        var top = edge.getBoundingClientRect().top + 2;
+        p.host.style.setProperty('--mb-bottom', (document.documentElement.clientHeight - top - hem) + 'px');
     }
 
     function clear() {
         clearTimeout(timer);
         anims.forEach(function (a) { a.cancel(); });
         anims = [];
-    }
-
-    // While it comes in: big in the middle of the frame, held there by a
-    // transform over its place on the chat box.
-    function hold(p) {
-        var grid = document.getElementById('mainGrid');
-        p.bot.style.transform = '';
-        var to = p.bot.getBoundingClientRect();
-        if (!grid || !to.height) return;
-        var g = grid.getBoundingClientRect(), cs = getComputedStyle(grid);
-        var top = g.top + parseFloat(cs.paddingTop), bottom = g.bottom - parseFloat(cs.paddingBottom);
-        var left = g.left + parseFloat(cs.paddingLeft), right = g.right - parseFloat(cs.paddingRight);
-        var h = (bottom - top) * BIG, w = h * to.width / to.height;
-        p.bot.style.transform = 'translate(' + ((left + right - w) / 2 - to.left) + 'px, ' +
-            ((top + bottom + h) / 2 - to.bottom) + 'px) scale(' + (h / to.height) + ')';
     }
 
     // The eyes' one animation (the splash's wake()): open out of a line, then blink.
@@ -125,139 +122,109 @@
         ], { delay: WAKE_AT, duration: span, fill: 'both' });
     }
 
-    // The entrance is over: the welcome words (Coder: its chat) come back.
-    function introEnd() {
-        document.body.classList.remove('mode-fresh');
-        if (!document.body.classList.contains('mode-intro')) return;
-        document.body.classList.remove('mode-intro');
-        document.dispatchEvent(new CustomEvent('modebot:intro-end'));
-    }
-
-    // On the chat box: the entrance is over.
+    // Out: the entrance is over.
     function landed(p) {
         clear();
         p.bot.style.transform = '';
-        p.bot.classList.add('settled', 'home');
-        introEnd();
-        document.body.classList.remove('mode-front');
-    }
-
-    // Onto the chat box by transform alone, from the middle.
-    function settle() {
-        var p = find();
-        if (!p) return;
-        var from = p.bot.getBoundingClientRect();
-        p.bot.style.transform = '';
-        p.bot.classList.add('settled');
-        var to = p.bot.getBoundingClientRect();
-        if (reduced() || !from.height || !to.height) return landed(p);
-        var move = glide = p.bot.animate([
-            { transform: 'translate(' + (from.left - to.left) + 'px, ' + (from.bottom - to.bottom) + 'px) scale(' + (from.height / to.height) + ')' },
-            { transform: 'none' }
-        ], { duration: SETTLE, easing: EASE_EXPO });
-        anims.push(move);
-        move.onfinish = function () { if (!leaving) landed(p); };
+        p.bot.classList.add('home');
     }
 
     // A fresh chat's run started (chain_bot.js): is it this chat's bot (coming
-    // in, on its way onto the chat box, or standing there) as that run's bot?
+    // out, or out) as that run's bot?
     function ready(kind) {
         var p = find();
         return !!p && p.host.classList.contains('on') && stay
             && !leaving && !handing && p.host.dataset.kind === kind;
     }
 
-    // Then it goes over to the run's bot's place itself (to: that bot, laid
-    // out there unseen) with the move the run's bot makes to the container's
-    // left, from wherever it is, in front of the frame on the way (its own
-    // entrance's fade, growth and wake go on meanwhile). There the run's bot
-    // takes over: done(where it is). Cut short (a mode picked, New chat, a
-    // chat opened), the run's bot takes over from wherever it is.
-    function flyTo(to, done) {
-        var p = find();
-        var from = p.bot.getBoundingClientRect();
-        clearTimeout(timer);
-        if (glide) glide.cancel();
+    // Then the run's bot comes in at its own place, from its left (comeIn),
+    // and this one goes back behind the bar, as it does when another mode is
+    // picked: no move from here over to there (owner, 2026-12-16: the flight
+    // over showed a glitch on the way). done() brings the run's bot in. With
+    // `after` (an Agent screen run) both wait till that is done (the screen
+    // is up): macOS adding the Agent screen's display stopped the whole
+    // screen for about 0.3 s (measured 2026-12-14), and a move jumps in that
+    // stop. Till then it stays as it is, and goes on blinking. Cut short
+    // meanwhile (a mode picked, New chat, a chat opened), the run's bot
+    // comes in at once.
+    function handOver(done, after) {
         handing = done;
-        flew = performance.now();
-        p.bot.style.transform = '';
-        // Its eyes stay open on the way, and no blink starts (bot_blink.js).
-        p.bot.classList.add('settled', 'home', 'flying');
-        introEnd();
-        document.body.classList.add('mode-front');
-        fly(p, from, to.getBoundingClientRect(), FLY, EASE_EXPO);
-    }
-
-    // The run ended on the way (chain_bot.js toReply): its place (rect) may
-    // have moved (a screen box gone), and the chat is about to glide up by
-    // `by` to the reply's end. It goes on from where it is to where its place
-    // will be, in the time left, no stop.
-    function retarget(rect, by) {
-        var p = find();
-        if (!handing || !p || !flight) return;
-        var at = { left: rect.left, bottom: rect.bottom - by, height: rect.height };
-        if (aim && Math.abs(at.left - aim.left) < 1 && Math.abs(at.bottom - aim.bottom) < 1
-            && Math.abs(at.height - aim.height) < 1) return;
-        var from = p.bot.getBoundingClientRect();
-        flight.onfinish = null;
-        flight.cancel();
-        fly(p, from, at, Math.max(400, FLY - (performance.now() - flew)), EASE_OUT);
-    }
-
-    // The move, by transform alone over its place on the chat box: from one
-    // rect to another, then the run's bot takes over (release).
-    function fly(p, from, at, duration, easing) {
-        aim = at;
-        var place = p.bot.getBoundingClientRect();
-        if (reduced() || !place.height || !at.height) return release();
-        function over(r) {
-            return 'translate(' + (r.left - place.left) + 'px, ' + (r.bottom - place.bottom) + 'px) scale(' + (r.height / place.height) + ')';
-        }
-        var move = flight = p.bot.animate([{ transform: over(from) }, { transform: over(at) }],
-                                          { duration: duration, easing: easing, fill: 'forwards' });
-        anims.push(move);
-        move.onfinish = release;
+        function then() { if (handing === done) release(); }
+        if (after) after.then(then, then);
+        else release();
     }
 
     function release() {
-        var p = find(), done = handing;
+        var done = handing;
         handing = null;
-        if (!p || !done) return;
-        var at = p.bot.getBoundingClientRect();
-        off(p);
-        done(at);
+        if (!done) return;
+        leave();
+        done();
+    }
+
+    // A bot's way in, from its left: the move and the fade this one comes
+    // out from behind the bar with (out), on `el`, a bot that stands in its
+    // place. The run's bot comes in with it too, small (chain_bot.js,
+    // coder_card.js). Gives its animations, the move first; none with
+    // movement turned off.
+    function comeIn(el) {
+        if (reduced()) return [];
+        return [
+            el.animate([{ transform: HIDDEN }, { transform: 'none' }], { duration: OUT, easing: EASE_SETTLE }),
+            // never there all at once
+            el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: FADE, easing: 'ease-out' })
+        ];
     }
 
     // The run it was kept for does not start (Stop came first, a start
-    // error): it goes. Already on its way over, it lands as that run's bot.
+    // error): it goes. Waiting for its run's Agent screen, it goes when that
+    // is up, as that run's bot comes in.
     function drop() {
-        if (!handing) leave();
+        if (!handing) hide();
     }
 
-    // Away: it fades out where it is (once), then is gone. Flying over, the
-    // run's bot takes over from where it is instead.
+    // Away (a task sent, a chat opened, New chat, a mode with no bot): back
+    // behind the bar, and no other comes out after it.
+    function hide() {
+        next = null;
+        leave();
+    }
+
+    // Back behind the bar (once) from wherever it is, then gone; the mode
+    // picked meanwhile comes out then (next). Its run's bot not in yet
+    // (handing): that comes in now.
     function leave() {
         var p = find();
         clearTimeout(timer);
         if (handing) return release();
         if (!p || !p.host.classList.contains('on') || leaving) return;
         leaving = true;
-        introEnd();
-        if (reduced()) return off(p);
-        var out = p.bot.animate([{ opacity: 1 }, { opacity: 0 }], { duration: LEAVE, easing: 'ease', fill: 'forwards' });
-        anims.push(out);
-        out.onfinish = function () { off(p); };
+        if (reduced()) return gone(p);
+        var at = getComputedStyle(p.bot).transform;
+        if (glide) glide.cancel();
+        var back = p.bot.animate([{ transform: at }, { transform: HIDDEN }],
+                                 { duration: BACK, easing: EASE_IN, fill: 'forwards' });
+        anims.push(back);
+        // and fades away as it ends there, so it never goes all at once (out)
+        anims.push(p.bot.animate([{ opacity: 1 }, { opacity: 0 }],
+                                 { delay: BACK - FADE, duration: FADE, easing: 'ease-in', fill: 'forwards' }));
+        back.onfinish = function () { gone(p); };
+    }
+
+    function gone(p) {
+        var kind = next;
+        next = null;
+        off(p);
+        if (kind) out(p, kind);
     }
 
     function off(p) {
         clear();
         leaving = false;
         p.host.classList.remove('on');
-        p.bot.classList.remove('settled', 'home', 'flying');
+        p.bot.classList.remove('home');
         p.bot.style.transform = '';
         p.eyes.style.removeProperty('transform');
-        introEnd();
-        document.body.classList.remove('mode-front');
     }
 
     function use(p, kind) {
@@ -272,53 +239,89 @@
         p.host.dataset.kind = kind;
     }
 
-    function enter(kind) {
-        if (handing) release();
-        if (!BOTS[kind]) return leave();
-        var p = parts();
-        if (!p) return;
+    // Out from behind the bar: from all of it behind the bar's edge till half
+    // shows, waking meanwhile. Then, in a fresh chat, it stays out (a task
+    // sent meanwhile keeps it for its run, chat_input.js; a chat opened or
+    // New chat sends it back); in a chat with turns it goes back.
+    function out(p, kind) {
         clear();
         leaving = false;
         use(p, kind);
-        p.bot.classList.remove('settled', 'home');
+        p.bot.classList.remove('home');
+        p.bot.style.transform = '';
         p.eyes.style.removeProperty('transform');
         p.host.classList.add('on');
+        place(p);
         stay = fresh();
+        document.dispatchEvent(new CustomEvent('modebot:out', { detail: { kind: kind } }));
         if (reduced()) {
             if (stay) landed(p);
             else off(p);
             return;
         }
-        document.body.classList.add('mode-intro', 'mode-front');
-        // a fresh chat's entrance: Coder's chat waits for it (cli_stage.css)
-        document.body.classList.toggle('mode-fresh', stay);
-        hold(p);
-        // The splash's hero: fades in, grows from 0.85x out of a blur, wakes.
-        anims.push(p.body.animate([{ opacity: 0 }, { opacity: 1 }], { duration: FADE, fill: 'both' }));
-        anims.push(p.body.animate([{ transform: 'scale(0.85)' }, { transform: 'scale(1)' }],
-                                  { duration: GROW, easing: EASE_SETTLE, fill: 'both' }));
-        anims.push(p.body.animate([{ filter: 'blur(6px)' }, { filter: 'blur(0px)' }],
-                                  { duration: GROW, easing: EASE_SETTLE, fill: 'both' }));
+        // Its half behind the bar shows blurred through it (left_bar.css): it
+        // fades in as it starts out, so it is never there all at once.
+        var came = comeIn(p.bot);
+        glide = came[0];
+        anims.push(came[0], came[1]);
         anims.push(wake(p.eyes));
-        // Fresh at the pick: onto the chat box (a task sent meanwhile keeps it
-        // for its run, chat_input.js; a chat opened or New chat took it away).
         timer = setTimeout(function () {
-            if (stay) settle();
+            if (stay) landed(p);
             else leave();
-        }, SETTLE_AT);
+        }, REST_AT);
     }
+
+    function enter(kind) {
+        if (handing) release();
+        if (!BOTS[kind]) return hide();
+        var p = parts();
+        if (!p) return;
+        if (!p.host.classList.contains('on')) return out(p, kind);
+        // A bot out already (or on its way out or back): back behind the bar
+        // first, then this one comes out.
+        next = kind;
+        leave();
+    }
+
+    // A new chat's bot without a pick: the mode the picker is on (a new chat
+    // is Computer use, chat.js), out by the bar. Out already as that mode's:
+    // it stays.
+    function home() {
+        var wrap = document.getElementById('agentModeWrap');
+        var mode = (wrap && wrap.dataset.mode) || lastMode;
+        if (!BOTS[mode] || !fresh()) return;
+        var p = find();
+        if (p && p.host.classList.contains('on') && !leaving && !handing && p.host.dataset.kind === mode) {
+            stay = true;
+            return;
+        }
+        enter(mode);
+    }
+
+    // The app started: its first chat's bot comes out once the splash is gone
+    // (script.js fades it out on 'splashDone', then removes it); with no
+    // splash, at once.
+    function homeAfterSplash() {
+        var tries = 0;
+        (function wait() {
+            if (document.getElementById('splashOverlay') && tries++ < 40) return setTimeout(wait, 100);
+            home();
+        })();
+    }
+    window.addEventListener('message', function (e) {
+        if (e.data === 'splashDone') homeAfterSplash();
+    });
 
     // A mode picked in the menu (agent_mode.js; every pick, not the silent
     // sets below). On the next frame: leaving Coder takes its stage away
     // in its own listener first (cli_stage.js), and the bot's place shows only then.
-    // Coder at once: its chat comes up in the same moment (cli_stage.js) and
-    // waits for the bot from its first frame (cli_stage.css).
+    // Coder at once: its chat is there in the same moment (cli_stage.js).
     // Coder picked again while it is already the mode: nothing (its chat
     // stays as it is; the old Coder bot did the same).
     document.addEventListener('agentmode:changed', function (e) {
         var mode = (e.detail || {}).mode, was = lastMode;
         lastMode = mode || '';
-        if (!BOTS[mode]) return leave();
+        if (!BOTS[mode]) return hide();
         if (mode === 'coder') {
             if (was !== 'coder') enter(mode);
             return;
@@ -328,24 +331,28 @@
     document.addEventListener('agentmode:ready', function () {
         var wrap = document.getElementById('agentModeWrap');
         lastMode = (wrap && wrap.dataset.mode) || '';
+        if (!document.getElementById('splashOverlay')) home();
     });
     // The menu set without a pick (a reopened chat's lock, New chat): the
-    // bot in a fresh chat becomes that mode's (also while it comes in), or
-    // goes. A frame later: New chat sets it too, and says so (chat:new) right
-    // after.
+    // bot in a fresh chat becomes that mode's (back behind the bar and that
+    // one out, as on a pick), or goes. A frame later: New chat sets it too,
+    // and says so (chat:new) right after.
     document.addEventListener('agentmode:set', function (e) {
         var mode = (e.detail || {}).mode;
         if (mode) lastMode = mode;
         requestAnimationFrame(function () {
             var p = find();
             if (!p || !p.host.classList.contains('on') || leaving || handing) return;
-            if (BOTS[mode] && fresh()) use(p, mode);
-            else leave();
+            if (!BOTS[mode] || !fresh()) hide();
+            else if (p.host.dataset.kind !== mode) enter(mode);
         });
     });
-    // A saved chat opened: no longer a fresh chat. After New chat: no bot.
-    document.addEventListener('chat:opened', leave);
-    document.addEventListener('chat:new', leave);
+    // A saved chat opened: no longer a fresh chat.
+    document.addEventListener('chat:opened', hide);
+    // New chat: its mode's bot comes out (after the set above).
+    document.addEventListener('chat:new', function () {
+        requestAnimationFrame(home);
+    });
 
-    window.modeBot = { enter: enter, hide: leave, ready: ready, flyTo: flyTo, retarget: retarget, drop: drop };
+    window.modeBot = { enter: enter, hide: hide, ready: ready, handOver: handOver, comeIn: comeIn, drop: drop };
 })();

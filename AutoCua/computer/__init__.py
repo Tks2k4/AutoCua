@@ -76,7 +76,7 @@ def _bind_service():
                                              MAIN_ACTION_DEFAULTS_CLAUDE,
                                              MAIN_REASONING_FIELDS, MAIN_NOTES_FIELDS_FAST,
                                              CLAUDE_REASONING_FIELDS, NOTE_TOOLS,
-                                             SCREEN_TOOLS)
+                                             SCREEN_TOOLS, AGENT_SCREEN_TOOLS)
     from ..memory_compression.controller import CompressionController
     # service.py imported view here, and view.py its own names with it.
     _bind_view()
@@ -104,7 +104,7 @@ def _bind_windows():
                                                  MAIN_ACTION_DEFAULTS_CLAUDE,
                                                  MAIN_REASONING_FIELDS, MAIN_NOTES_FIELDS_FAST,
                                                  CLAUDE_REASONING_FIELDS, NOTE_TOOLS,
-                                                 SCREEN_TOOLS)
+                                                 SCREEN_TOOLS, AGENT_SCREEN_TOOLS)
     from ..memory_compression.controller import CompressionController
     _bind_view()
     from .view import (AgentResponseFormatter, decode_step, encode_step,
@@ -131,6 +131,7 @@ def _bind_linux():
                                                MAIN_REASONING_FIELDS, MAIN_NOTES_FIELDS_FAST,
                                                CLAUDE_REASONING_FIELDS, NOTE_TOOLS,
                                                SCREEN_TOOLS)
+    AGENT_SCREEN_TOOLS = ()          # Linux has no Agent screen
     from ..memory_compression.controller import CompressionController
     _bind_view()
     from .view import (AgentResponseFormatter, decode_step, encode_step,

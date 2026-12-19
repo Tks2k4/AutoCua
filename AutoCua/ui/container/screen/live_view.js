@@ -15,12 +15,22 @@
 // ride on the scripts that drive the page. Where there is none, or it breaks,
 // the big box shows the screen box's own pictures, as they come. The list is
 // asked from /api/agent_screen/opened while the box is open (a Mac or Windows gives one).
+//   window.exchangeDone(on) app_exchange on the Mac's Agent screen (ui/service.py
+//                           ask_in_page): an app is on the user's own screen;
+//                           Done shows above the chat box, and is the answer.
+// Take back, on the Mac's Agent screen: while an app of the user's is lent to
+// the agent, "Take back <its name>" stands in the "Agent running…" row above
+// the chat box (showLent). One click and it is on their own screen again.
 // =====================================================================
 (function () {
     'use strict';
 
     var FILM = '/api/agent_screen/live';
     var OPENED = '/api/agent_screen/opened';
+    var ANSWER = '/api/user-answer';              // where Done goes (exchangeDone)
+    var LENT = '/api/agent_screen/lent';          // the user's apps that are lent to the agent (showLent)
+    var TAKE_BACK = '/api/agent_screen/take_back';
+    var LENT_EVERY = 1000;                        // ms between two looks at what is lent
     var MOVE = 460;                               // ms: the box grows, and goes back
     var EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
     var LIST_EVERY = 1500;                        // ms between two looks at what is open
@@ -187,9 +197,162 @@
         else stopFilm();
     }
 
+    // The strip above the chat box is one panel with one speed
+    // (chat_input.css --strip-speed; popup.tsx reads it: stripSpeed). What
+    // stands in its "Agent running…" row, Done and Take back, comes in at that
+    // speed (live_view.css) and goes at it here: it fades as it came, then
+    // leaves the page. Shown again while it goes (stay), it stays.
+    function goAway(el) {
+        if (!el || !el.parentNode || el.leaving) return;
+        var time = window.stripSpeed ? window.stripSpeed() : 0;
+        if (!time || !el.animate) { el.remove(); return; }
+        el.classList.add('going');
+        var fade = el.leaving = el.animate([{ opacity: 1 }, { opacity: 0 }],
+            { duration: time, easing: 'ease', fill: 'forwards' });
+        var end = function () {
+            if (el.leaving !== fade) return;        // shown again meanwhile
+            stay(el);
+            el.remove();
+        };
+        fade.finished.then(end, end);
+    }
+    function stay(el) {
+        if (!el || !el.leaving) return;
+        var fade = el.leaving;
+        el.leaving = null;
+        el.classList.remove('going');
+        fade.cancel();
+    }
+
+    // app_exchange on the Mac's Agent screen (ui/service.py ask_in_page): an
+    // app of the Agent screen is on the user's own screen, for something they
+    // do in it themselves. Done, in the middle of "Agent running…" above the
+    // chat box, is the answer to the waiting run, and the app
+    // then goes back by itself. Not sent, Done can be pressed again.
+    var exchangeBtn = null, exchanging = false;
+    window.exchangeDone = function (on) {
+        if (!on) {
+            exchanging = false;
+            goAway(exchangeBtn);
+            return;
+        }
+        if (exchanging) return;
+        if (!exchangeBtn) {
+            exchangeBtn = document.createElement('button');
+            exchangeBtn.type = 'button';
+            exchangeBtn.className = 'popup-button live-done';     // Yes's look (chat_input/popup/popup.css)
+            exchangeBtn.textContent = 'Done';
+            exchangeBtn.addEventListener('click', function (e) {
+                // Not a double click's second press: Done stands where Yes was.
+                if (!exchanging || exchangeBtn.disabled || (e && e.detail > 1)) return;
+                exchangeBtn.disabled = true;
+                fetch(ANSWER, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ pick: 1, text: 'Done' })
+                }).then(function () { window.exchangeDone(false); })
+                    .catch(function (err) {
+                        console.error('Error sending Done:', err);
+                        exchangeBtn.disabled = false;
+                    });
+            });
+        }
+        exchanging = true;
+        stay(exchangeBtn);
+        exchangeBtn.disabled = false;
+        // The run's row shown: a question still up in the strip slides away.
+        var strip = byId('agentResponseStrip');
+        if (strip && strip.classList.contains('asking') && window.hideUserChoice) window.hideUserChoice();
+        if (strip) strip.classList.add('active');
+        ((strip && strip.querySelector('.strip-run')) || strip || document.body).appendChild(exchangeBtn);
+    };
+
+    // An app that is with the user holds the run on its question till Done:
+    // another chat leaves it waiting, as it does a question still in the box
+    // (chat.js).
+    var questionWaiting = window.questionWaiting;
+    window.questionWaiting = function () { return exchanging || !!(questionWaiting && questionWaiting()); };
+
+    // Take back, on the Mac's Agent screen. An app of the user's that the agent
+    // took (app_exchange take) is lent to it until the agent gives it back,
+    // the user takes it back, or the run ends. While it is lent, "Take back
+    // <its name>" stands at the right end of the "Agent running…" row above
+    // the chat box, one button for each such app, coming and going at the
+    // strip's one speed, as Done does (goAway). One click, no question: the
+    // app is on the user's own screen again, in front, and theirs; the run
+    // goes on without it (ui/service.py /api/agent_screen/take_back). Which
+    // apps are lent is asked from /api/agent_screen/lent while the run goes,
+    // as the agent gives one back by itself too.
+    var backs = null, lentTimer = null, lentNow = '';
+    function showLent(apps) {
+        var lent = (Array.isArray(apps) ? apps : []).filter(function (app) { return app && app.pid; });
+        var now = lent.map(function (app) { return app.pid + ':' + app.name; }).join('\n');
+        if (now === lentNow) return;
+        lentNow = now;
+        if (!lent.length) {
+            goAway(backs);
+            return;
+        }
+        if (!backs) {
+            backs = document.createElement('span');
+            backs.className = 'live-backs';
+        }
+        stay(backs);
+        backs.textContent = '';
+        lent.forEach(function (app) {
+            var name = String(app.name || 'app');
+            var one = document.createElement('button');
+            one.type = 'button';
+            one.className = 'popup-button popup-no live-back';      // No's look (chat_input/popup/popup.css)
+            one.textContent = 'Take back ' + name;
+            one.title = 'Bring ' + name + ' back to your screen. The agent goes on without it.';
+            one.addEventListener('click', function (e) {
+                // Not a double click's second press.
+                if (one.disabled || (e && e.detail > 1)) return;
+                one.disabled = true;
+                fetch(TAKE_BACK, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ pid: app.pid })
+                }).then(function (answer) { return answer.json(); })
+                    .then(function (said) {
+                        if (!said || !said.ok) {
+                            // Not moved: it can be pressed again.
+                            console.error('Take back:', said && said.why);
+                            one.disabled = false;
+                        }
+                        askLent();
+                    })
+                    .catch(function (err) {
+                        console.error('Error taking the app back:', err);
+                        one.disabled = false;
+                    });
+            });
+            backs.appendChild(one);
+        });
+        var strip = byId('agentResponseStrip'), row = strip && strip.querySelector('.strip-run');
+        if (row && backs.parentNode !== row) row.appendChild(backs);
+    }
+    function askLent() {
+        if (!window.fetch) return;
+        fetch(LENT)
+            .then(function (answer) { return answer.ok ? answer.json() : null; })
+            .then(function (said) { if (lentTimer && said) showLent(said.apps); })
+            .catch(function () { /* the buttons stay as they are */ });
+    }
+    function watchLent(on) {
+        clearInterval(lentTimer);
+        lentTimer = null;
+        if (on) {
+            lentTimer = setInterval(askLent, LENT_EVERY);
+            askLent();
+        } else showLent([]);
+    }
+
     window.screenLive = function (on) {
         turn.classList.remove('agent-screen-shot');
         turn.classList.toggle('agent-screen-live', !!on);
+        watchLent(!!on);
         if (on) onShot(); else hide('end');
     };
 

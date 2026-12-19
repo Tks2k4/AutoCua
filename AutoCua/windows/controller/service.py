@@ -1,6 +1,10 @@
 import contextlib
 import ctypes
 import logging
+import os
+import random
+import subprocess
+import sys
 import threading
 import time
 import warnings
@@ -1038,6 +1042,542 @@ def _agent_screen_click(x, y, clicks=1, right=False):
         takes = _agent_screen_close_pop_ups(target)
         return _agent_screen_click_part(top, target, part, x, y, clicks, takes, right)
     raise _NotDone("there is no window at that place")
+
+
+# ---------------------------------------------------------------------------
+# Agent screen: push_screen, the user's real screen on the agent's desktop (see _agent_screen_push)
+# ---------------------------------------------------------------------------
+# The user does one thing on the agent's desktop themselves: their real screen goes there (SwitchDesktop),
+# with their own mouse and keyboard, and a button at the bottom middle brings their own screen back.
+# Measured on a real screen before it was written: every monitor shows that desktop; after an admin
+# prompt, Ctrl+Alt+Del, the lock screen and sleep, Windows comes back to it, not to the user's own; and
+# Windows did not come back by itself when the program that switched was ended (watched for 10 s), so a
+# guard does that.
+# The button's text there: first where the user is, then the way back, and after that a witty line of the
+# agent's, in an order of each visit's own, with the way back again after every three of them. A line stays
+# _PUSH_LINE_TIME seconds, then the next comes up from below while it leaves upward (_PUSH_SLIDE_TIME seconds,
+# over _PUSH_RISE of the button's height, slowly at both ends).
+# The witty lines are short, so that the button stays small: it is as wide as its longest line needs.
+_PUSH_OPENING, _PUSH_WAY_BACK = "You are inside the Agent screen", "Click when done"
+_PUSH_LINE_TIME, _PUSH_SLIDE_TIME, _PUSH_RISE = 4.0, 0.7, 0.55
+_PUSH_WIT = (
+    "You are the boss", "I serve you, sir", "When will you give it back to me?", "Click me when you are done",
+    "One click and I am back at work", "Done? Click me. I'm ready.", "Finished? Give me a click.",
+    "I'm the way back. Click me.", "Click me and I take it from here", "Your exit is this button",
+    "Tap out here when you are done", "Click = I get my job back", "Hand it back with one click",
+    "Miss your own screen? Click.", "This button takes you home", "Click me. I promise to behave.",
+    "All done? I'm one click away.", "Press me when the deed is done", "Click and the robot resumes",
+    "Your screen is one click away", "Click to return my keyboard", "Click me, I'll take the wheel",
+    "Ready when you are. Click.", "Wrap it up, then click me", "Click to release the human",
+    "End of your shift? Click here.", "Click here. I've got the rest.", "Give me the nod. Or a click.",
+    "A click here ends my break", "Click once. No password needed.", "Click me before I get rusty",
+    "Tag me back in. Click here.", "Visiting hours: until you click", "Take your time. I'm on the clock.",
+    "Watching and learning, boss", "So that's how humans do it", "I could never click like that",
+    "Nice mouse work. Very organic.", "I'm not peeking. Much.", "My turn soon? No pressure.",
+    "Waiting patiently. Mostly.", "You type. I take notes.", "Human at work. Do not disturb.",
+    "I'll just sit here. Quietly.", "Is it my turn yet?", "Wow. Real fingers. Fancy.",
+    "This is your screen now. Enjoy.", "I warmed the screen up for you", "No rush. I don't get tired.",
+    "You do the hard part. Classic.", "Me: 0 clicks. You: all of them.", "I had it. Almost. Sort of.",
+    "Thanks for the rescue, boss", "Even robots need a hand", "Teamwork: you work, I watch",
+    "Promise I won't touch anything", "Your wish is my command line", "Standing by, chief",
+    "Be gentle with my desktop", "I'm stretching my circuits", "This part needed a human touch",
+    "You're doing great. I think.", "Behold: a human in the loop", "You said Yes. No take-backs.",
+    "Coffee break for me, then", "I'll remember this kindness", "Go on, show me how it's done",
+    "I was this close. Honest.", "You have the wheel, captain", "At your service, as always",
+    "Plot twist: the human helps", "My hero has arrived", "Don't mind me. Just a button.",
+    "Living my best button life", "Shh. A master is working.", "Standing ovation, sitting button",
+    "No hands. That's why you're here.", "The floor is yours, boss", "I kept your seat warm",
+    "Idle hands? I have none.", "You're faster than my scan", "Was that a double click? Bold.",
+    "Respect. That was a clean click.", "Boss mode: on", "Under new management: you", "My screen is your screen",
+    "Make yourself at home", "You steer. I'll admire.", "No pressure. Okay, a little.", "Loading patience... 100%",
+    "I don't sigh. But if I could...", "Screen sharing, the hard way", "Honored to be your button",
+    "This button is always on top", "Waiting is my second best skill", "You have the mouse. I have hope.",
+    "Tell no one I needed help", "Our little secret, boss", "Welcome to my side of the PC",
+    "Your move, grandmaster",
+)
+# Its look: white (a light grey under the mouse) with a thin grey ring, and grey text with the app's text
+# shimmer (ui/thinking_orb/shimmer.css): a dark band crosses the text, left to right, every _PUSH_SHINE_TIME
+# seconds. The text's grey and the band's are one value each, for red, green and blue alike.
+_PUSH_FILL, _PUSH_FILL_HOT, _PUSH_RING = 0x00FFFFFF, 0x00F5F5F5, 0x00D0D0D0
+_PUSH_INK, _PUSH_SHINE, _PUSH_SHINE_TIME = 0x7C, 0x0D, 2.0
+# The shade around the button: black, at most _PUSH_SHADE of 255 strong, blurred over _PUSH_SHADE_BLUR pixels
+# and _PUSH_SHADE_DROP pixels lower than the button (both for a screen at 100%).
+_PUSH_SHADE, _PUSH_SHADE_BLUR, _PUSH_SHADE_DROP = 60, 10.0, 1.0
+# The button now: the mouse on it, its font, the screen's scale, this visit's lines in their order, each
+# line's size in that font, when it came up; the strips of the visit's glow, and how strong it is now.
+_push_look = {"hot": False, "font": None, "scale": 1.0, "lines": (), "sizes": {}, "since": 0.0, "glow": (), "breath": -1}
+_gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+_WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, _HWND, _UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+
+class _WindowClass(ctypes.Structure):
+    """WNDCLASSEXW: a kind of window, with the function that takes its messages."""
+    _fields_ = [("cbSize", _UINT), ("style", _UINT), ("lpfnWndProc", _WNDPROC), ("cbClsExtra", _INT),
+                ("cbWndExtra", _INT), ("hInstance", _HANDLE), ("hIcon", _HANDLE), ("hCursor", _HANDLE),
+                ("hbrBackground", _HANDLE), ("lpszMenuName", wintypes.LPCWSTR), ("lpszClassName", wintypes.LPCWSTR),
+                ("hIconSm", _HANDLE)]
+
+
+class _Paint(ctypes.Structure):
+    """PAINTSTRUCT: what a window is given to draw itself."""
+    _fields_ = [("hdc", _HANDLE), ("fErase", _BOOL), ("rcPaint", wintypes.RECT), ("fRestore", _BOOL),
+                ("fIncUpdate", _BOOL), ("rgbReserved", ctypes.c_byte * 32)]
+
+
+class _TrackMouse(ctypes.Structure):
+    """TRACKMOUSEEVENT: a window asks to be told when the mouse leaves it."""
+    _fields_ = [("cbSize", wintypes.DWORD), ("dwFlags", wintypes.DWORD), ("hwndTrack", _HWND),
+                ("dwHoverTime", wintypes.DWORD)]
+
+
+for _library, _name, _gives, _takes in (
+        (_user32, "SwitchDesktop", _BOOL, (_HANDLE,)),
+        (_user32, "RegisterClassExW", wintypes.ATOM, (ctypes.POINTER(_WindowClass),)),
+        (_user32, "DefWindowProcW", ctypes.c_ssize_t, (_HWND, _UINT, wintypes.WPARAM, wintypes.LPARAM)),
+        (_user32, "ShowWindow", _BOOL, (_HWND, _INT)),
+        (_user32, "SetWindowRgn", _INT, (_HWND, _HANDLE, _BOOL)),
+        (_user32, "GetMessageW", _BOOL, (ctypes.POINTER(wintypes.MSG), _HWND, _UINT, _UINT)),
+        (_user32, "TranslateMessage", _BOOL, (ctypes.POINTER(wintypes.MSG),)),
+        (_user32, "DispatchMessageW", ctypes.c_ssize_t, (ctypes.POINTER(wintypes.MSG),)),
+        (_user32, "PostQuitMessage", None, (_INT,)),
+        (_user32, "BeginPaint", _HANDLE, (_HWND, ctypes.POINTER(_Paint))),
+        (_user32, "EndPaint", _BOOL, (_HWND, ctypes.POINTER(_Paint))),
+        (_user32, "FillRect", _INT, (_HANDLE, ctypes.POINTER(wintypes.RECT), _HANDLE)),
+        (_user32, "InvalidateRect", _BOOL, (_HWND, _HANDLE, _BOOL)),
+        (_user32, "TrackMouseEvent", _BOOL, (ctypes.POINTER(_TrackMouse),)),
+        (_user32, "LoadCursorW", _HANDLE, (_HANDLE, _HANDLE)),
+        (_user32, "SetTimer", ctypes.c_size_t, (_HWND, ctypes.c_size_t, _UINT, _HANDLE)),
+        (_user32, "RegisterHotKey", _BOOL, (_HWND, _INT, _UINT, _UINT)),
+        (_user32, "SystemParametersInfoW", _BOOL, (_UINT, _UINT, _HANDLE, _UINT)),
+        (_user32, "GetDpiForSystem", _UINT, ()),
+        (_user32, "GetDC", _HANDLE, (_HWND,)),
+        (_user32, "ReleaseDC", _INT, (_HWND, _HANDLE)),
+        (_gdi32, "CreateSolidBrush", _HANDLE, (wintypes.DWORD,)),
+        (_gdi32, "CreatePen", _HANDLE, (_INT, _INT, wintypes.DWORD)),
+        (_gdi32, "DeleteObject", _BOOL, (_HANDLE,)),
+        (_gdi32, "SelectObject", _HANDLE, (_HANDLE, _HANDLE)),
+        (_gdi32, "SetBkMode", _INT, (_HANDLE, _INT)),
+        (_gdi32, "SetTextColor", wintypes.DWORD, (_HANDLE, wintypes.DWORD)),
+        (_gdi32, "RoundRect", _BOOL, (_HANDLE, _INT, _INT, _INT, _INT, _INT, _INT)),
+        (_gdi32, "CreateFontW", _HANDLE, (_INT, _INT, _INT, _INT, _INT, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+                                          wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+                                          wintypes.LPCWSTR)),
+        (_gdi32, "CreateRoundRectRgn", _HANDLE, (_INT, _INT, _INT, _INT, _INT, _INT)),
+        (_gdi32, "GetTextExtentPoint32W", _BOOL, (_HANDLE, wintypes.LPCWSTR, _INT, ctypes.POINTER(wintypes.SIZE))),
+        (_gdi32, "ExtTextOutW", _BOOL, (_HANDLE, _INT, _INT, _UINT, ctypes.POINTER(wintypes.RECT), wintypes.LPCWSTR,
+                                        _UINT, _HANDLE)),
+        (_gdi32, "CreateCompatibleDC", _HANDLE, (_HANDLE,)),
+        (_gdi32, "CreateCompatibleBitmap", _HANDLE, (_HANDLE, _INT, _INT)),
+        (_gdi32, "CreateBitmap", _HANDLE, (_INT, _INT, _UINT, _UINT, ctypes.c_char_p)),
+        (_user32, "UpdateLayeredWindow", _BOOL, (_HWND, _HANDLE, ctypes.POINTER(wintypes.POINT),
+                                                 ctypes.POINTER(wintypes.SIZE), _HANDLE, ctypes.POINTER(wintypes.POINT),
+                                                 wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)),
+        (_gdi32, "BitBlt", _BOOL, (_HANDLE, _INT, _INT, _INT, _INT, _HANDLE, _INT, _INT, wintypes.DWORD)),
+        (_gdi32, "DeleteDC", _BOOL, (_HANDLE,)),
+        (_kernel32, "GetModuleHandleW", _HANDLE, (wintypes.LPCWSTR,)),
+        (_kernel32, "CreateEventW", _HANDLE, (_HANDLE, _BOOL, _BOOL, wintypes.LPCWSTR)),
+        (_kernel32, "SetEvent", _BOOL, (_HANDLE,)),
+        (_kernel32, "CloseHandle", _BOOL, (_HANDLE,)),
+        (_kernel32, "WaitForSingleObject", wintypes.DWORD, (_HANDLE, wintypes.DWORD)),
+        (_user32, "GetAsyncKeyState", ctypes.c_short, (_INT,)),
+        (_user32, "GetSystemMetrics", _INT, (_INT,)),
+):
+    _function = getattr(_library, _name)
+    _function.restype, _function.argtypes = _gives, list(_takes)
+
+# push_screen's guard, a small program of its own (_agent_screen_push_guard starts it): it says that it is up
+# (the event with "-up" after its name), then waits for this app to end, or for the visit to end (the event).
+# Has the app ended, it puts the user's own screen back, once the agent's desktop is the one on it: a screen of
+# Windows' own in between (the lock screen) is waited out, with no time limit, and it ends once the user's own
+# desktop is on. It holds the agent's desktop open till then, so that this one is still there to be left.
+# Its arguments: this app's process id, the event's name, the agent's desktop's name.
+_PUSH_GUARD = """
+import ctypes, sys, time
+from ctypes import wintypes
+u, k = ctypes.WinDLL('user32'), ctypes.WinDLL('kernel32')
+for function in (u.OpenDesktopW, u.OpenInputDesktop, k.OpenProcess, k.OpenEventW):
+    function.restype = ctypes.c_void_p
+u.OpenDesktopW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+u.OpenInputDesktop.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+u.SwitchDesktop.argtypes = u.CloseDesktop.argtypes = (ctypes.c_void_p,)
+u.GetUserObjectInformationW.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p)
+k.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+k.OpenEventW.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR)
+k.SetEvent.argtypes = (ctypes.c_void_p,)
+k.WaitForMultipleObjects.argtypes = (wintypes.DWORD, ctypes.c_void_p, wintypes.BOOL, wintypes.DWORD)
+home = u.OpenDesktopW('Default', 0, False, 0x0100)
+agent = u.OpenDesktopW(sys.argv[3], 0, False, 0x0100)
+app = k.OpenProcess(0x00100000, False, int(sys.argv[1]))
+done = k.OpenEventW(0x00100000, False, sys.argv[2])
+up = k.OpenEventW(0x0002, False, sys.argv[2] + '-up')
+if not (home and app and done and up):
+    sys.exit(1)
+k.SetEvent(up)
+if k.WaitForMultipleObjects(2, (ctypes.c_void_p * 2)(app, done), False, 0xFFFFFFFF) != 0:
+    sys.exit(0)
+name, size = ctypes.create_unicode_buffer(256), wintypes.DWORD()
+while True:
+    shown = u.OpenInputDesktop(0, False, 0x0001)
+    if shown:
+        name.value = ''
+        u.GetUserObjectInformationW(shown, 2, name, ctypes.sizeof(name), ctypes.byref(size))
+        u.CloseDesktop(shown)
+        if name.value == sys.argv[3]:
+            u.SwitchDesktop(home)
+        elif name.value == 'Default':
+            break
+    time.sleep(0.5)
+"""
+
+
+def _agent_screen_push_guard(done):
+    """push_screen's guard is started (_PUSH_GUARD), to watch this app until the event named `done` is set.
+    True once it is up and watching, which it says itself (10 s are given for that). A go-between starts it
+    and ends at once: the guard is then no child of this app's processes, so ending the app's whole process
+    tree does not end the guard with it. As a child it brought the screen back when the one process was ended,
+    and died with a kill of the tree, and then the screen stayed on the agent's desktop (both measured).
+    Both are run with -I: a file named like one of Python's own in the folder the app was started from would
+    stop them otherwise."""
+    quiet = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    between = ("import subprocess, sys; quiet = subprocess.DEVNULL; "
+               "subprocess.Popen(sys.argv[1:], creationflags=0x08000200, stdin=quiet, stdout=quiet, stderr=quiet)")
+    command = [sys.executable, "-I", "-c", between, sys.executable, "-I", "-c", _PUSH_GUARD, str(os.getpid()), done,
+               _AGENT_SCREEN_DESKTOP]
+    up = _kernel32.CreateEventW(None, True, False, done + "-up")                 # the guard sets it once it watches
+    try:
+        for flags in (0x08000000 | 0x01000000, 0x08000000):     # no window; and out of this app's job, where allowed
+            try:
+                started = subprocess.run(command, creationflags=flags, timeout=30, **quiet).returncode == 0
+            except OSError:
+                continue
+            except subprocess.TimeoutExpired:
+                return False
+            return started and bool(up) and _kernel32.WaitForSingleObject(up, 10000) == 0
+        return False
+    finally:
+        if up:
+            _kernel32.CloseHandle(up)
+
+
+def _agent_screen_push_draw(hwnd, dc, now):
+    """push_screen's button as it is drawn `now` seconds after it came up: white with a thin grey ring, and one
+    of this visit's lines in grey, with the app's text shimmer, a dark band that crosses the text. When a
+    line's time is over, the next one comes up from below while it leaves upward, both fading. All of it is
+    drawn on a picture in memory and put on the window in one go, so that nothing flickers."""
+    box = wintypes.RECT()
+    _user32.GetClientRect(hwnd, ctypes.byref(box))
+    w, h, scale = box.right, box.bottom, _push_look["scale"]
+    memory, picture = _gdi32.CreateCompatibleDC(dc), _gdi32.CreateCompatibleBitmap(dc, w, h)
+    old_picture = _gdi32.SelectObject(memory, picture)
+    ring = _gdi32.CreateSolidBrush(_PUSH_RING)
+    _user32.FillRect(memory, ctypes.byref(box), ring)
+    _gdi32.DeleteObject(ring)
+    paper = _PUSH_FILL_HOT if _push_look["hot"] else _PUSH_FILL
+    pen, fill = _gdi32.CreatePen(0, max(1, round(1.5 * scale)), _PUSH_RING), _gdi32.CreateSolidBrush(paper)
+    old_pen, old_fill = _gdi32.SelectObject(memory, pen), _gdi32.SelectObject(memory, fill)
+    corner = round(16 * scale)
+    _gdi32.RoundRect(memory, 0, 0, w, h, corner, corner)
+    _gdi32.SelectObject(memory, old_pen)
+    _gdi32.SelectObject(memory, old_fill)
+    _gdi32.DeleteObject(pen)
+    _gdi32.DeleteObject(fill)
+    _gdi32.SetBkMode(memory, 1)
+    old_font = _gdi32.SelectObject(memory, _push_look["font"])
+    # Which line it is, and how far the change to it has come (0 to 1; the first line is there from the start).
+    turn = (now + _PUSH_SLIDE_TIME / 2) / _PUSH_LINE_TIME
+    come = min(1.0, (turn - int(turn)) * _PUSH_LINE_TIME / _PUSH_SLIDE_TIME) if int(turn) else 1.0
+    come = come * come * (3 - 2 * come)                 # slowly away, slowly to its place
+    rise = _PUSH_RISE * h
+    shown = [(int(turn), round((1 - come) * rise), come)]   # (the line, how far below its place, how strong)
+    if come < 1.0:
+        shown.append((int(turn) - 1, -round(come * rise), 1 - come))
+    paper, edge = paper & 0xFF, max(1, round(2 * scale))    # the fill's grey; the text is never drawn over the ring
+    for line, below, strength in shown:
+        text = _push_look["lines"][line % len(_push_look["lines"])]
+        wide, high = _push_look["sizes"][text]
+        x, y = (w - wide) // 2, (h - high) // 2 + below
+        # The band, as the app's shimmer has it (ui/thinking_orb/shimmer.css): its middle goes from one text
+        # width before the text to one after it, it is 0.8 of the text wide and darkest in its middle.
+        middle, half = x - wide + 3 * wide * (now % _PUSH_SHINE_TIME) / _PUSH_SHINE_TIME, max(1.0, 0.4 * wide)
+        left, right = max(x, round(middle - half)), min(x + wide, round(middle + half))
+        cuts = {x, x + wide} | (set(range(left, right, max(2, round(4 * scale)))) | {right} if left < right else set())
+        cuts = sorted(cuts)
+        for a, b in zip(cuts, cuts[1:]):                # the text piece by piece, each piece in its own grey
+            piece = wintypes.RECT(max(a, edge), edge, min(b, w - edge), h - edge)
+            if piece.left >= piece.right:
+                continue
+            dark = max(0.0, 1 - abs((a + b) / 2 - middle) / half)
+            grey = _PUSH_INK + (_PUSH_SHINE - _PUSH_INK) * dark
+            grey = round(paper + (grey - paper) * strength)
+            _gdi32.SetTextColor(memory, grey | grey << 8 | grey << 16)
+            _gdi32.ExtTextOutW(memory, x, y, 0x0004, ctypes.byref(piece), text, len(text), None)   # cut to the piece
+    _gdi32.SelectObject(memory, old_font)
+    _gdi32.BitBlt(dc, 0, 0, w, h, memory, 0, 0, 0x00CC0020)
+    _gdi32.SelectObject(memory, old_picture)
+    _gdi32.DeleteObject(picture)
+    _gdi32.DeleteDC(memory)
+
+
+@_WNDPROC
+def _agent_screen_push_proc(hwnd, message, wparam, lparam):
+    """push_screen's button: what it does with each message Windows gives it."""
+    try:
+        if message == 0x000F:                           # draw yourself
+            paint = _Paint()
+            _agent_screen_push_draw(hwnd, _user32.BeginPaint(hwnd, ctypes.byref(paint)),
+                                    time.monotonic() - _push_look["since"])
+            _user32.EndPaint(hwnd, ctypes.byref(paint))
+            return 0
+        if message == 0x0014:                           # clear the background: the drawing covers all of it
+            return 1
+        if message == _WM_MOUSEACTIVATE:
+            return 3                                    # "do not make me active": the app in use keeps the keyboard
+        if message == _WM_MOUSEMOVE and not _push_look["hot"]:
+            _push_look["hot"] = True
+            track = _TrackMouse(ctypes.sizeof(_TrackMouse), 0x0002, hwnd, 0)       # say when the mouse leaves
+            _user32.TrackMouseEvent(ctypes.byref(track))
+            _user32.InvalidateRect(hwnd, None, False)
+            return 0
+        if message == 0x02A3:                           # the mouse left
+            _push_look["hot"] = False
+            _user32.InvalidateRect(hwnd, None, False)
+            return 0
+        if message in (_WM_LBUTTONUP, 0x0312):          # a click on it, or Ctrl+Alt+Backspace
+            if message == 0x0312:       # the keys are let go first (2 s at most): the app in front there reads that
+                _agent_screen_wait(2.0, lambda: not any(_user32.GetAsyncKeyState(key) & 0x8000    # too, and does not
+                                                        for key in (0x11, 0x12, 0x08)))           # take them as held
+            _user32.DestroyWindow(hwnd)
+            return 0
+        if message == 0x0113 and wparam == 2:           # many times a second: the next picture of its moving text,
+            _user32.InvalidateRect(hwnd, None, False)   # and the glow's breath
+            _agent_screen_push_breathe()
+            return 0
+        if message == 0x0113:                           # each second: above every window again, its shade under it
+            for window in (_user32.GetWindow(hwnd, 4), hwnd):       # 4: the window that owns it, which is its shade
+                if window:
+                    _user32.SetWindowPos(window, ctypes.c_void_p(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+            return 0
+        if message == 0x0002:                           # it is gone: its thread's loop ends
+            _user32.PostQuitMessage(0)
+            return 0
+    except Exception as e:                              # never leave the user there on a fault: the button goes
+        logger.error(f"push_screen: the button failed: {e!r}")
+        _user32.PostQuitMessage(0)
+        return 0
+    return _user32.DefWindowProcW(hwnd, message, wparam, lparam)
+
+
+def _agent_screen_push_shade(x, y, w, h, scale, instance):
+    """A soft, very light dark shade all around push_screen's button (its place and size are given), so that
+    the white button stands out from a light wallpaper: a see-through window of its own that a click goes
+    through. The button is made as a window it owns, so the button is always the one above. Gives the
+    window, not shown yet, or None when it could not be made: the button then comes up without one."""
+    from PIL import Image, ImageDraw, ImageFilter           # here, not at the top: only a push draws one
+    blur, drop = _PUSH_SHADE_BLUR * scale, round(_PUSH_SHADE_DROP * scale)
+    pad = round(3 * blur)                                   # the blur fades out within this much
+    size = (w + 2 * pad, h + 2 * pad)
+    shape = Image.new("L", size, 0)
+    ImageDraw.Draw(shape).rounded_rectangle((pad, pad + drop, pad + w - 1, pad + drop + h - 1), round(8 * scale),
+                                            fill=_PUSH_SHADE)
+    dark, none = shape.filter(ImageFilter.GaussianBlur(blur)), Image.new("L", size, 0)
+    bits = Image.merge("RGBA", (none, none, none, dark)).tobytes()      # black, as strong at each pixel as `dark` says
+    return _agent_screen_push_layer(x - pad, y - pad, size, bits, instance)
+
+
+def _agent_screen_push_layer(x, y, size, bits, instance):
+    """A see-through window at x, y of the screen that a click goes through and that is never active, with the
+    picture `bits` of that size on it (for each pixel blue, green, red and how strong it is, the colours
+    already times that). Not shown yet. None when it could not be made."""
+    hwnd = _user32.CreateWindowExW(_EX_LAYERED | _EX_TRANSPARENT | _EX_TOPMOST | 0x00000080 | _EX_NOACTIVATE, "Static", "",
+                                   0x80000000, x, y, size[0], size[1], None, None, instance, None)
+    if not hwnd:
+        return None
+    screen = _user32.GetDC(None)
+    memory, picture = _gdi32.CreateCompatibleDC(screen), _gdi32.CreateBitmap(size[0], size[1], 1, 32, bits)
+    old_picture = _gdi32.SelectObject(memory, picture)
+    blend = (ctypes.c_ubyte * 4)(0, 0, 255, 1)              # over what lies under it, by the picture's own strength
+    drawn = _user32.UpdateLayeredWindow(hwnd, screen, None, ctypes.byref(wintypes.SIZE(*size)), memory,
+                                        ctypes.byref(wintypes.POINT(0, 0)), 0, blend, 2)
+    _gdi32.SelectObject(memory, old_picture)
+    _gdi32.DeleteObject(picture)
+    _gdi32.DeleteDC(memory)
+    _user32.ReleaseDC(None, screen)
+    if not drawn:
+        _user32.DestroyWindow(hwnd)
+        return None
+    return hwnd
+
+
+def _agent_screen_push_glow(instance):
+    """The glow of a visit, on the agent's desktop while the user is there: the soft light along the main
+    monitor's four edges that Full control shows while an agent works (utils/agent_glow.py: its picture, its
+    strength and its slow breath). Four see-through strips: the middle of the screen has no window over it.
+    Gives the strips, on show, or none when they could not be made: the button then comes up without it."""
+    strips = []
+    try:
+        from ...utils import agent_glow                     # here, not at the top: only a push draws one
+        w, h = _user32.GetSystemMetrics(0), _user32.GetSystemMetrics(1)         # the main monitor, in real pixels
+        thick = max(16, min(int(min(w, h) * agent_glow.GLOW_FRACTION), min(w, h) // 2))
+        field = agent_glow.build_edge_glow(w, h, thick, agent_glow.GLOW_OPACITY)
+        for box in agent_glow.edge_strips(w, h, thick):
+            part = field.crop(box)
+            strip = _agent_screen_push_layer(box[0], box[1], part.size, agent_glow._premultiplied_bgra(part), instance)
+            if not strip:
+                raise OSError("Windows refused a strip of it")
+            strips.append(strip)
+        for strip in strips:
+            _user32.ShowWindow(strip, 4)                    # shown, not made active
+    except Exception as e:
+        logger.warning(f"push_screen: no glow this time: {e!r}")
+        for strip in strips:
+            _user32.DestroyWindow(strip)
+        strips = []
+    return strips
+
+
+def _agent_screen_push_breathe():
+    """The visit's glow is as strong as its slow breath says now: in and out, as in Full control. Only the
+    strength changes, the picture stays. A fault leaves the glow as it is: the button goes on."""
+    if not _push_look["glow"]:
+        return
+    try:
+        from ...utils import agent_glow
+        high = 0.5 - 0.5 * np.cos(2 * np.pi * time.monotonic() / agent_glow.BREATH_SECONDS)
+        breath = round(255 * (agent_glow.BREATH_LOW + (agent_glow.BREATH_HIGH - agent_glow.BREATH_LOW) * high))
+        if breath != _push_look["breath"]:
+            _push_look["breath"] = breath
+            blend = (ctypes.c_ubyte * 4)(0, 0, breath, 1)
+            for strip in _push_look["glow"]:
+                _user32.UpdateLayeredWindow(strip, None, None, None, None, None, 0, blend, 2)
+    except Exception as e:
+        logger.warning(f"push_screen: the glow breathes no more: {e!r}")
+        _push_look["glow"] = ()
+
+
+def _agent_screen_push_button(desk, ready, state):
+    """push_screen's button, on a thread of its own that has joined the agent's desktop: at the bottom middle
+    of the main monitor, above every window, till it is clicked (or Ctrl+Alt+Backspace is pressed there).
+    It has no title and takes no keyboard: the agent's typing goes to the titled app window in front
+    (_agent_screen_key_target), and a titled panel of a test, always on top there, took it (measured).
+    Its shade (_agent_screen_push_shade) lies under it and goes with it, and so does the visit's glow along
+    the screen's edges (_agent_screen_push_glow), under both."""
+    font, shade, glow = None, None, ()
+    try:
+        _user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))        # counts in real pixels, as the scan does
+        if not _user32.SetThreadDesktop(desk):
+            raise OSError("the second desktop could not be joined: " + ctypes.FormatError(ctypes.get_last_error()))
+        scale = _push_look["scale"] = (_user32.GetDpiForSystem() or 96) / 96.0
+        _push_look["hot"] = False
+        font = _push_look["font"] = _gdi32.CreateFontW(-round(14 * scale), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI")
+        instance = _kernel32.GetModuleHandleW(None)
+        kind = _WindowClass(ctypes.sizeof(_WindowClass), 0x0003, _agent_screen_push_proc, 0, 0, instance,
+                            None, _user32.LoadCursorW(None, 32649), None, None, "AutoCuaPushButton", None)   # a hand
+        if not _user32.RegisterClassExW(ctypes.byref(kind)) and ctypes.get_last_error() != 1410:   # 1410: an earlier push made it
+            raise OSError("its kind of window was refused: " + ctypes.FormatError(ctypes.get_last_error()))
+        wit, lines = random.sample(_PUSH_WIT, len(_PUSH_WIT)), [_PUSH_OPENING, _PUSH_WAY_BACK]
+        for at in range(0, len(wit), 3):                                         # this visit's lines, in their order
+            lines += wit[at:at + 3] + [_PUSH_WAY_BACK]
+        words, sizes, screen = wintypes.SIZE(), {}, _user32.GetDC(None)
+        old_font = _gdi32.SelectObject(screen, font)
+        for line in set(lines):                                                  # each line's size in that font
+            _gdi32.GetTextExtentPoint32W(screen, line, len(line), ctypes.byref(words))
+            sizes[line] = (words.cx, words.cy)
+        _gdi32.SelectObject(screen, old_font)
+        _user32.ReleaseDC(None, screen)
+        _push_look["lines"], _push_look["sizes"], _push_look["since"] = tuple(lines), sizes, time.monotonic()
+        area = wintypes.RECT()
+        _user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(area), 0)          # the main monitor, without its taskbar
+        w, h = max(wide for wide, _ in sizes.values()) + round(44 * scale), round(40 * scale)   # room for its longest line
+        x, y = area.left + (area.right - area.left - w) // 2, area.bottom - h - round(18 * scale)
+        glow = _push_look["glow"] = _agent_screen_push_glow(instance)            # first: it lies under the other two
+        _push_look["breath"] = -1
+        shade = _agent_screen_push_shade(x, y, w, h, scale, instance)
+        hwnd = _user32.CreateWindowExW(_EX_TOPMOST | 0x00000080 | _EX_NOACTIVATE, "AutoCuaPushButton", "", 0x80000000,
+                                       x, y, w, h, shade, None, instance, None)  # above all, no taskbar entry, never active
+        if not hwnd:
+            raise OSError("it could not be made: " + ctypes.FormatError(ctypes.get_last_error()))
+        corner = round(16 * scale)
+        _user32.SetWindowRgn(hwnd, _gdi32.CreateRoundRectRgn(0, 0, w + 1, h + 1, corner, corner), True)
+        if shade:
+            _user32.ShowWindow(shade, 4)
+        _user32.ShowWindow(hwnd, 4)                                              # shown, not made active
+        _user32.SetTimer(hwnd, 1, 1000, None)
+        _user32.SetTimer(hwnd, 2, 10, None)             # its moving text: at each tick of Windows' clock, 64 a second
+        if not _user32.RegisterHotKey(hwnd, 1, 0x0001 | 0x0002, 0x08):           # Ctrl+Alt+Backspace
+            logger.warning("push_screen: Ctrl+Alt+Backspace is taken by another program: the button is the one way back")
+        state["hwnd"], state["ok"] = hwnd, bool(_user32.IsWindowVisible(hwnd))
+    except Exception as e:
+        _push_look["glow"] = ()
+        for window in (shade, *glow):
+            if window:
+                _user32.DestroyWindow(window)
+        if font:
+            _gdi32.DeleteObject(font)
+        state["error"] = str(e)
+        ready.set()
+        return
+    ready.set()
+    message = wintypes.MSG()
+    while _user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:
+        _user32.TranslateMessage(ctypes.byref(message))
+        _user32.DispatchMessageW(ctypes.byref(message))
+    _push_look["glow"] = ()
+    for window in (shade, *glow):
+        if window:
+            _user32.DestroyWindow(window)
+    _gdi32.DeleteObject(font)
+
+
+def _agent_screen_push():
+    """push_screen, after the user's Yes: their real screen goes to the agent's desktop, on every monitor, and
+    they work there with their own mouse and keyboard. The main monitor's edges glow there as in Full
+    control. A white button at the bottom middle of the main monitor, with lines that change, brings their
+    own screen back at a click, and so does Ctrl+Alt+Backspace there. It returns once they are back: a
+    screen of Windows' own that comes in between (the lock screen, an admin prompt) is waited out. Nothing
+    is switched unless the button is on show and the guard is up (_agent_screen_push_guard). Raises
+    _NotDone, with the user's own screen on, when it could not be done."""
+    home = _user32.OpenDesktopW("Default", 0, False, 0x0100)                     # the right to switch back to it
+    desk = _user32.OpenDesktopW(_AGENT_SCREEN_DESKTOP, 0, False, 0x10000000)
+    done_name = f"AutoCuaPushScreen-{os.getpid()}-{time.monotonic_ns()}"
+    done = _kernel32.CreateEventW(None, True, False, done_name)                  # set once the visit is over
+    ready, state, thread, switched = threading.Event(), {"ok": False, "error": "", "hwnd": None}, None, False
+    try:
+        if not home or not desk or not done:
+            raise _NotDone("the second desktop is not there" if home and done else "Windows refused what the switch needs")
+        thread = threading.Thread(target=_agent_screen_push_button, args=(desk, ready, state), name="autocua-push",
+                                  daemon=True)
+        thread.start()
+        ready.wait(15)
+        if not state["ok"]:
+            raise _NotDone("the button that brings the user back could not be shown there"
+                           + (f" ({state['error']})" if state["error"] else ""))
+        if not _agent_screen_push_guard(done_name):
+            raise _NotDone("the guard that brings the user's screen back could not be started")
+        if not _user32.SwitchDesktop(desk):
+            raise _NotDone("Windows did not switch the screen: " + ctypes.FormatError(ctypes.get_last_error()))
+        switched = True
+        logger.info("push_screen: the user's screen is on the Agent screen")
+        thread.join()                               # till the user presses the button there
+    finally:
+        back = bool(home) and _agent_screen_wait(3.0, lambda: _user32.SwitchDesktop(home))
+        if switched and not back:       # a screen of Windows' own is on: Windows puts the agent's desktop back after
+            logger.warning("push_screen: the user's own screen is not back yet: trying on")     # it (measured), so
+            while not _user32.SwitchDesktop(home):                                  # this goes on, the guard still up
+                time.sleep(0.2)
+            back = True
+        if thread is not None and thread.is_alive():        # not switched: the button goes
+            if state["hwnd"]:
+                _user32.PostMessageW(state["hwnd"], _WM_CLOSE, 0, 0)
+            thread.join(5)
+        if done:
+            _kernel32.SetEvent(done)                # the guard ends
+            _kernel32.CloseHandle(done)
+        if home:
+            _user32.CloseDesktop(home)
+        if desk:
+            _agent_screen_wait(0.2, lambda: _user32.CloseDesktop(desk))     # closes once the button's thread is gone
+        if home and not back:
+            logger.error("push_screen: the user's own screen could not be put back")
 
 
 class ControllerService:
