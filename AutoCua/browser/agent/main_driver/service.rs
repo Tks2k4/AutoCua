@@ -21,6 +21,7 @@ use serde_json::{json, Map, Value};
 
 use super::view;
 use crate::browser::connector::{truthy, BrowserScanner, CHROME_PORT};
+use crate::image_to_text::service::{image_line, into_turn, mark, previous_run, ImageToText, Shows};
 
 // Run-boundary request markers: on resume, the bridge entry that ended the
 // prior run gets its empty tool slot filled with the NEW run's request, so the
@@ -91,7 +92,9 @@ fn current_os() -> &'static str {
 /// With a session_id, only that session's subdirectory is wiped — parallel
 /// agents each own scratchpad/{session_id}/ and must not touch each other's.
 /// Without one (single-agent run), the whole scratchpad is cleared exactly as
-/// before, which also garbage-collects stale session subdirs.
+/// before, which also garbage-collects stale session subdirs, except the side
+/// panel's task's folder (scratchpad/chat_<id>/) while that task runs: it has a
+/// lane of its own beside this run (bridge.rs run_on).
 fn cleanup_scratchpad(agent_dir: &PathBuf, session_id: Option<&str>) -> PyResult<()> {
     let mut scratchpad = agent_dir
         .parent()
@@ -103,8 +106,12 @@ fn cleanup_scratchpad(agent_dir: &PathBuf, session_id: Option<&str>) -> PyResult
     if scratchpad.exists() {
         let entries = std::fs::read_dir(&scratchpad)
             .map_err(|e| PyIOError::new_err(format!("{}: {e}", scratchpad.display())))?;
+        let panel_on = session_id.is_none() && crate::browser::bridge::run_on();
         for item in entries.flatten() {
             let path = item.path();
+            if panel_on && path.is_dir() && item.file_name().to_string_lossy().starts_with("chat_") {
+                continue;
+            }
             let res = if path.is_dir() {
                 std::fs::remove_dir_all(&path)
             } else {
@@ -411,10 +418,26 @@ pub struct AgentService {
     tool_callback: Option<Py<PyAny>>,
     token_callback: Option<Py<PyAny>>,
     prior_history: Option<Py<PyAny>>,
+    /// Turns each step's screenshot into text, beside the run. None when it
+    /// could not be built: the run then goes on as one without it.
+    images: Option<Py<ImageToText>>,
+    /// A chat of the app or the extension: its history is saved and goes on.
+    chat: bool,
+    /// One agent of several, or a sub-agent: nobody reads its history after.
+    single_tab: bool,
     state: Mutex<RunState>,
 }
 
 impl AgentService {
+    /// Tells the image-to-text agent the step just added to the history: its
+    /// screenshot's text goes there, and its calls go with the next one.
+    fn tie_image_text(&self, am: &Bound<'_, PyList>, calls: &[Value]) -> PyResult<()> {
+        if let Some(images) = &self.images {
+            images.get().added(am.get_item(am.len() - 1)?.cast_into::<PyString>()?, calls);
+        }
+        Ok(())
+    }
+
     fn stop_set(&self, py: Python<'_>) -> PyResult<bool> {
         match &self.stop_event {
             Some(ev) => ev.bind(py).call_method0("is_set")?.is_truthy(),
@@ -598,7 +621,7 @@ impl AgentService {
                     if tool_calls.is_truthy()? {
                         // A native assistant turn carries its substance in the
                         // tool_calls (the `reasoning` call, or the notes on the
-                        // action calls in fast mode and older saves) — render
+                        // action calls in older saves) — render
                         // it the readable four-block way.
                         let calls: Value = pythonize::depythonize(&tool_calls)?;
                         out.push_str(&view::snapshot_turn(&Self::message_text(&content)?, &calls));
@@ -797,9 +820,9 @@ impl AgentService {
         cleanup_scratchpad(&agent_dir, session_id.as_deref())?;
 
         // Speed mode: "fast" swaps in fast_system_prompt.md AND the `memory`
-        // notes tool (next_goal alone) for the `reasoning` one. The two halves
-        // move together or not at all: without the fast prompt the WHOLE mode
-        // falls back to quality rather than run that contradiction.
+        // notes tool for the `reasoning` one. The two halves move together or not
+        // at all: without the fast prompt the WHOLE mode falls back to quality
+        // rather than run that contradiction.
         let speed_str = match &speed {
             Some(v) if !v.is_none() => v.str()?.extract::<String>()?.to_lowercase(),
             _ => "quality".to_string(),
@@ -901,14 +924,24 @@ impl AgentService {
             scanner
         };
 
-        // Fast mode draws no cursor: the point of the mode is that every tool
-        // fires the moment the previous one has landed, and the cursor's glide
-        // and press were the one thing that paced actions by the clock.
+        // Fast mode's cursor is never waited for: the point of the mode is
+        // that every tool fires the moment the previous one has landed, so the
+        // page plays a quick glide and press on its own while the real action
+        // goes out at once, and there is no bubble (owner, 2026-12-21).
         if speed_final == "fast" {
             if let Ok(mut inner) = scanner.get().inner.lock() {
-                inner.set_cursor_enabled(false);
+                inner.set_cursor_quick(true);
+                // A short wait for the page (owner, 2026-12-21).
+                inner.set_fast_scan(true);
             }
         }
+
+        // The second agent, which turns each step's screenshot into text
+        // (image_to_text). A run goes on without it when it cannot be built.
+        let main = llm_manager.get();
+        let key = main.runtime_api_key.clone();
+        let images = ImageToText::beside(py, Shows::Page, &main.provider, &main.model_short_name, key);
+        let chat = ask_callback.is_some();
 
         // Controller — pure Rust in the same crate, driving the same scanner.
         // web_callback/shell_callback are accepted for GUI parity only; no
@@ -1071,6 +1104,9 @@ impl AgentService {
             tool_callback,
             token_callback,
             prior_history: prior,
+            images,
+            chat,
+            single_tab,
             state: Mutex::new(RunState {
                 scrape_mode: false,
                 scrape_start: None,
@@ -1085,6 +1121,13 @@ impl AgentService {
     #[getter]
     fn assistant_messages(&self, py: Python<'_>) -> Py<PyAny> {
         self.state.lock().unwrap().assistant_messages.clone_ref(py)
+    }
+
+    /// The image-to-text agent of this run, for a chat's `finish`
+    /// (ui/service.py). None when there is none.
+    #[getter]
+    fn images(&self, py: Python<'_>) -> Option<Py<ImageToText>> {
+        self.images.as_ref().map(|images| images.clone_ref(py))
     }
 
     #[getter]
@@ -1107,6 +1150,42 @@ impl AgentService {
             return Ok(py.None());
         }
         Ok(pythonize::pythonize(py, &tabs)?.unbind())
+    }
+
+    /// What this request has written so far, for the chat's meta data box (ui/service.py
+    /// _ext_meta): its to-do and its notes, as their files have them, and the data it scraped
+    /// (its indexes, run_indexes).
+    fn meta(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let read = |p: &PathBuf| std::fs::read_to_string(p).unwrap_or_default();
+        let scrapes: Vec<Value> = crate::browser::controller::run_script::service::window::run_indexes()
+            .into_iter()
+            .map(|(id, title)| json!({"id": id, "title": title}))
+            .collect();
+        let meta = json!({
+            "todo": read(&self.controller.todo_tracker.todo_file),
+            "notes": read(&self.controller.scratchpad_service.scratchpad_file),
+            "scrapes": scrapes,
+        });
+        Ok(pythonize::pythonize(py, &meta)?.unbind())
+    }
+
+    /// The data a saved chat scraped, from the folder its history points at: each index as
+    /// `meta` gives it, with when it was stored (`at`, seconds since the epoch). For the
+    /// chats saved before their meta data was (ui/service.py _ext_open).
+    #[staticmethod]
+    fn scrapes_of(py: Python<'_>, tool_responses: Bound<'_, PyList>) -> PyResult<Py<PyAny>> {
+        let mut found: Vec<Value> = Vec::new();
+        if let Some(dir) = seeded_scrapes_dir(&tool_responses) {
+            let folder = dir.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+            for n in 1usize.. {
+                let Ok(text) = std::fs::read_to_string(dir.join(format!("{n}.json"))) else { break };
+                let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                let field = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+                let at = chrono::DateTime::parse_from_rfc3339(&field("time")).map_or(0.0, |t| t.timestamp_millis() as f64 / 1000.0);
+                found.push(json!({"id": format!("{folder}/{n}"), "title": field("title"), "at": at}));
+            }
+        }
+        Ok(pythonize::pythonize(py, &found)?.unbind())
     }
 
     #[getter]
@@ -1245,6 +1324,9 @@ impl AgentService {
                     }
                     tr.set_item(tr.len() - 1, request_marker(max_no + 1, &task))?;
                 }
+                if let Some(images) = &self.images {
+                    images.get().resume(&am)?;
+                }
                 println!("Resumed memory: {} prior step(s) loaded", am.len());
             }
         }
@@ -1373,11 +1455,8 @@ impl AgentService {
                 // tool on offer to answer it (controller/dialog).
                 let popup = scanner.dialog_view(py)?;
                 self.llm_manager.get().set_dialog_step(popup.is_some());
-                // Fast mode sends no screenshot: the model works from the
-                // tree alone (fast_system_prompt.md) and every request is
-                // hundreds of KB lighter. The capture itself is unchanged;
-                // only the model stops receiving it.
-                annotated_image_base64 = if self.speed == "fast" { None } else { img };
+                // Both modes send the screenshot (fast mode too, owner 2026-12-21).
+                annotated_image_base64 = img;
                 all_tabs_text = tabs;
 
                 let took = format!(
@@ -1389,8 +1468,6 @@ impl AgentService {
                     println!("Image captured - annotated: {} chars ({took})", b64.len());
                 } else if popup.is_some() {
                     println!("Popup open - shown in place of the scan ({took})");
-                } else if self.speed == "fast" {
-                    println!("Tree only - fast mode sends no screenshot ({took})");
                 } else {
                     println!("NO IMAGE - annotated image is None! ({took})");
                 }
@@ -1399,6 +1476,21 @@ impl AgentService {
                     Some(view) => format!("<dialog>\n{view}\n</dialog>"),
                     None => format!("<element_tree>\n{element_tree_text}\n</element_tree>"),
                 };
+            }
+
+            // The steps whose screenshot has become text by now get it in the history
+            // (image_to_text). `settled`: the first step still waiting for its own. The
+            // waiting screenshots go out in front of the page's. A popup or a scrape read in
+            // the page's place goes without them, and so does a page that brings the screens
+            // of a read along: a provider takes only so many pictures.
+            let mut settled = am.len();
+            let mut waiting: Vec<String> = Vec::new();
+            if let Some(images) = &self.images {
+                (settled, waiting) = images.get().place(&am)?;
+                let read = self.speed != "fast" && self.state.lock().is_ok_and(|st| !st.scrape_shots.is_empty());
+                if !image_sent || read {
+                    waiting.clear();
+                }
             }
 
             // -- Live context, rebuilt fresh EVERY step ------------------------
@@ -1441,7 +1533,7 @@ impl AgentService {
                 let base = format!("<{request_tag}>\n{task}\n</{request_tag}>");
                 let mut msg = format!("{base}\n\n{state_block}\n\n{page_block}");
                 if image_sent {
-                    msg.push_str("\n\n<image>Annotated screenshot with bounding boxes</image>");
+                    msg.push_str(&image_line(waiting.len(), "page"));
                     msg.push_str("\n\n<critical>Pure vision first: decide which element to interact with from the screenshot alone, then refer to <element_tree> for its [id].</critical>");
                 }
                 user_message = msg;
@@ -1452,9 +1544,10 @@ impl AgentService {
                 user_message.push_str(CLAUDE_BATCH_REMINDER);
             }
 
-            // Build the API messages as a real NATIVE dialogue. APPEND-ONLY:
-            // nothing already in the transcript is ever rewritten, so the
-            // prompt-cache prefix stays valid across steps.
+            // Build the API messages as a real NATIVE dialogue. APPEND-ONLY up
+            // to the first step still waiting for its screenshot's text (`cut`):
+            // nothing before it is ever rewritten, so the prompt-cache prefix
+            // stays valid across steps.
             let messages = PyList::empty(py);
             let sys_msg = PyDict::new(py);
             sys_msg.set_item("role", "system")?;
@@ -1469,7 +1562,11 @@ impl AgentService {
             }
 
             let n_hist = am.len();
+            let mut cut = 0;
             for i in 0..n_hist {
+                if i == settled {
+                    cut = messages.len();
+                }
                 let is_recent = i == n_hist - 1;
                 let step_msg: String = am.get_item(i)?.str()?.extract()?;
                 let step = view::decode_step(&step_msg);
@@ -1487,12 +1584,15 @@ impl AgentService {
                         // provider translates it back into its dialect.
                         asst.set_item("provider_meta", pythonize::pythonize(py, &step.meta)?)?;
                     }
+                    // What its screenshot showed, in front of its calls (image_to_text).
+                    into_turn(&step_msg, &asst)?;
                 } else {
                     // Legacy step: keep the old trim for older entries.
-                    let content = if is_recent {
-                        step_msg.clone()
-                    } else {
-                        trim_history_entry(&step_msg)
+                    let ended = if self.speed == "fast" { previous_run(&step_msg) } else { None };
+                    let content = match ended {
+                        Some(ended) => ended,
+                        None if is_recent => step_msg.clone(),
+                        None => trim_history_entry(&step_msg),
                     };
                     asst.set_item("content", content)?;
                 }
@@ -1509,6 +1609,10 @@ impl AgentService {
                 }
             }
 
+            if settled == n_hist {
+                cut = messages.len();
+            }
+
             let live = PyDict::new(py);
             live.set_item("role", "user")?;
             live.set_item("content", &user_message)?;
@@ -1517,43 +1621,8 @@ impl AgentService {
             // Capture the exact payload for the debug memory log.
             self.state.lock().unwrap().last_messages = messages.clone().into_any().unbind();
 
-            // Prompt caching (OpenRouter/Anthropic/AWS): mark the newest
-            // PERSISTENT turn - never the live user message, never an
-            // assistant turn.
-            let provider_name = self.provider_name();
-            if (provider_name == "openrouter" || provider_name == "anthropic" || provider_name == "aws")
-                && messages.len() > 2
-            {
-                for i in (0..messages.len()).rev() {
-                    if i == messages.len() - 1 {
-                        continue; // skip the ephemeral live user message
-                    }
-                    let cache_msg = messages.get_item(i)?;
-                    let role: String = match cache_msg.call_method1("get", ("role",)) {
-                        Ok(r) if !r.is_none() => r.str()?.extract()?,
-                        _ => String::new(),
-                    };
-                    if role != "tool" && role != "user" {
-                        continue;
-                    }
-                    let content = cache_msg.call_method1("get", ("content",))?;
-                    if let Ok(s) = content.cast::<PyString>() {
-                        let text: String = s.extract()?;
-                        if !text.is_empty() {
-                            let block = pythonize::pythonize(
-                                py,
-                                &json!([{
-                                    "type": "text",
-                                    "text": text,
-                                    "cache_control": {"type": "ephemeral"}
-                                }]),
-                            )?;
-                            cache_msg.set_item("content", block)?;
-                        }
-                    }
-                    break;
-                }
-            }
+            // Prompt caching: the newest PERSISTENT turn is marked (image_to_text).
+            mark(self.llm_manager.get(), &messages, cut)?;
 
             // ---- The guarded section (Python's outer try) --------------------
             let mut step_ctx: Option<StepCtx> = None;
@@ -1570,6 +1639,9 @@ impl AgentService {
                 &mut reasoning_only_count,
                 image_sent,
                 annotated_image_base64.as_deref(),
+                &formatted_element_tree,
+                waiting,
+                settled,
                 &mut step_ctx,
                 &mut final_status,
                 &mut final_message,
@@ -1611,6 +1683,13 @@ impl AgentService {
         }
         self.emit_flow(py, "run_end", None);
 
+        // The run is over, however it ended: the last screenshots still become
+        // text. A chat's owner has its end on screen first and calls `finish`
+        // itself (ui/service.py). Nobody reads a sub-agent's history after it.
+        if let (Some(images), false) = (&self.images, self.chat || self.single_tab) {
+            images.get().finish(py, &am)?;
+        }
+
         // Compression still pending at run end — result discarded; make sure
         // the indicator stops.
         self.compression.bind(py).call_method0("finish_run")?;
@@ -1645,11 +1724,13 @@ impl AgentService {
         reasoning_only_count: &mut i32,
         image_sent: bool,
         annotated_image_base64: Option<&str>,
+        formatted_element_tree: &str,
+        waiting: Vec<String>,
+        settled: usize,
         step_ctx: &mut Option<StepCtx>,
         final_status: &mut String,
         final_message: &mut String,
     ) -> PyResult<Flow> {
-        let _ = task;
         if image_sent {
             println!("Screenshot sent to LLM (annotated)");
         }
@@ -1670,16 +1751,27 @@ impl AgentService {
         let core = self.llm_manager.get();
         // The screens the last scrape read covered go with this input, once,
         // after the page's own screenshot (run_script window.rs). Fast mode
-        // sends no picture at all.
+        // sends the page's screenshot alone.
         let scrape_shots: Vec<String> = self
             .state
             .lock()
             .map(|mut st| std::mem::take(&mut st.scrape_shots))
             .unwrap_or_default();
-        let mut shots: Vec<String> = annotated_image_base64.map(str::to_string).into_iter().collect();
+        // The screenshots still without their text come first (image_to_text).
+        if !waiting.is_empty() {
+            println!("{} earlier screenshot(s) sent along, their text is not written yet", waiting.len());
+        }
+        let mut shots = waiting;
+        shots.extend(annotated_image_base64.map(str::to_string));
         if self.speed != "fast" && !scrape_shots.is_empty() {
             println!("{} screenshot(s) of the scrape read sent to LLM", scrape_shots.len());
             shots.extend(scrape_shots);
+        }
+        // The small agent reads the page's screenshot and element tree at the same time.
+        if let Some(images) = &self.images {
+            let page = self.scanner.get();
+            let (url, scale) = (page.current_url(py)?, page.dpr(py)?);
+            images.get().start(py, *step_number, annotated_image_base64, task, &url, formatted_element_tree, scale);
         }
         let Some(outcome) = self.send_or_stop(py, msgs, shots)? else {
             println!("\nAgent stopped by user (model call let go).");
@@ -1711,11 +1803,11 @@ impl AgentService {
         // Runtime compression trigger: context size is fresh in last_usage.
         // Not from inside scrape mode: the mode's steps leave the history at
         // the exit (retire_scrape_mode), and a splice there would move the
-        // mode's start.
+        // mode's start. Only the steps up to `settled`: one still waiting for
+        // its screenshot's text would be compressed without it.
         if !self.state.lock().map(|st| st.scrape_mode).unwrap_or(false) {
-            self.compression
-                .bind(py)
-                .call_method1("maybe_trigger", (am, tr, original_task))?;
+            let done = (am.get_slice(0, settled), tr.get_slice(0, settled), original_task);
+            self.compression.bind(py).call_method1("maybe_trigger", done)?;
         }
 
         println!("LLM response received");
@@ -1733,8 +1825,7 @@ impl AgentService {
         // [{type, ...}] action dicts route_action has always consumed.
         // Where this mode's notes live. Quality: on the `reasoning` tool
         // (thinking optional, memory + next_goal every step), action tools
-        // carry only their own fields. Fast: `memory` alone, on every call,
-        // no `reasoning` tool - unchanged.
+        // carry only their own fields. Fast: on the `memory` tool, one text.
         // A Claude model in quality mode: `agent_memory`, memory + next_goal
         // every step and no thinking field at all.
         let fast = self.speed == "fast";
@@ -1877,7 +1968,7 @@ impl AgentService {
                 .map_err(|k| pyo3::exceptions::PyKeyError::new_err(k.to_string()))?;
             let normalized =
                 view::encode_step(&resp_text, &Value::Array(wired), provider_meta.as_ref());
-            // Only the fields this mode carries (fast has next_goal alone,
+            // Only the fields this mode carries (fast has `memory` alone,
             // Claude's `agent_memory` has no thinking).
             let mut display = Map::new();
             let mut thinking: Option<String> = None;
@@ -1912,6 +2003,7 @@ impl AgentService {
             }
             self.save_conversation_files(py, messages, &display_payload, image_sent, *step_number);
             am.append(&normalized)?;
+            self.tie_image_text(am, &replay_calls)?;
             tr.append(view::encode_results(&note_results))?;
             println!("{}", view::format_response_impl(&display_payload, true));
             if let Some(cb) = &self.text_callback {
@@ -1944,6 +2036,7 @@ impl AgentService {
                 // snapshot shows the prose the model wrote, not the codec JSON
                 self.save_conversation_files(py, messages, &resp_text, image_sent, *step_number);
                 am.append(&normalized)?;
+                self.tie_image_text(am, &[])?;
                 tr.append(format!(
                     "<tool_response>\n{}\n</tool_response>",
                     view::dumps_pretty(&json!({"message": "no tool called"}))
@@ -1993,7 +2086,8 @@ impl AgentService {
             };
             display.insert("thinking".into(), value);
         }
-        if let Some(m) = track.get("memory") {
+        // Fast: a turn without its `memory` call (`done`) shows no empty line.
+        if let Some(m) = track.get("memory").filter(|m| !fast || truthy(m)) {
             display.insert("memory".into(), m.clone());
         }
         if let Some(g) = track.get("next_goal") {
@@ -2039,6 +2133,7 @@ impl AgentService {
 
         // Record the turn with an empty result slot, backfilled after routing.
         am.append(&normalized)?;
+        self.tie_image_text(am, &all_calls)?;
         tr.append(py.None())?;
 
         // A call naming a tool that doesn't exist is answered with an error

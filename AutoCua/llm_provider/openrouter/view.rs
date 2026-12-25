@@ -128,29 +128,41 @@ const MODEL_MAPPINGS: &[(&str, &[(&str, Value)])] = &[
         ("effort", Text("xhigh")),
         ("coder_effort", Text("high")),
     ]),
-    // OpenAI is GPT-6 Astra at `medium`, the same entry the direct openai
+    // Gemini 4 Helium (added 2026-12-19); the router's id has no "4".
+    ("gemini-4-helium", &[
+        ("api_name", Text("google/gemini-helium")),
+        ("vision", Flag(true)),
+        ("display_name", Text("Gemini 4 Helium")),
+        ("effort", Text("low")),
+        ("coder_effort", Text("medium")),
+    ]),
+    // OpenAI is GPT-6.3 Astra at `medium`, the same entry the direct openai
     // provider carries, so switching a model between the two providers is a
     // routing change and not a capability change.
-    ("gpt-6-astra", &[
-        ("api_name", Text("openai/gpt-6-astra")),
-        // Batches only on the Responses endpoint with async tools; the
-        // provider routes it there (see ../responses.py).
+    ("gpt-6.3-astra", &[
+        ("api_name", Text("openai/gpt-6.3-astra")),
+        // With tools it runs on the Responses endpoint; the provider routes it
+        // there. `step_call`: the notes and all actions of a turn are one call
+        // (see STEP in ../responses.rs).
         ("async_tools", Flag(true)),
+        ("step_call", Flag(true)),
         ("vision", Flag(true)),
-        ("display_name", Text("GPT-6 Astra")),
+        ("display_name", Text("GPT-6.3 Astra")),
         // Astra publishes low/medium/high/xhigh/max and rejects `none` and
         // `minimal`; one entry, at `medium`.
         ("effort", Text("medium")),
         ("coder_effort", Text("high")),
         ("coder_max_tokens", Number(16000)),
     ]),
-    // Luna and Sol are OpenRouter only (not in the direct openai table). Both
-    // behave like Astra: probed 2026-09-23 with the real driver, coder and
-    // minion prompts, chat/completions gave the notes call alone turn after
-    // turn at every effort, and the async Responses route batches them.
+    // Luna and Sol behave like Astra: probed 2026-09-23 with the real driver,
+    // coder and minion prompts, chat/completions gave the notes call alone
+    // turn after turn at every effort. Since December the async Responses
+    // route does the same (Luna 2026-12-22, Terra and Sol 2026-12-23), so
+    // every GPT-6 entry has `step_call`.
     ("gpt-6-luna", &[
         ("api_name", Text("openai/gpt-6-luna")),
         ("async_tools", Flag(true)),
+        ("step_call", Flag(true)),
         ("vision", Flag(true)),
         ("display_name", Text("GPT-6 Luna")),
         // Accepts every level from none to max; `low` matches the table.
@@ -158,23 +170,25 @@ const MODEL_MAPPINGS: &[(&str, &[(&str, Value)])] = &[
         ("coder_effort", Text("medium")),
         ("coder_max_tokens", Number(16000)),
     ]),
-    ("gpt-6-sol", &[
-        ("api_name", Text("openai/gpt-6-sol")),
+    ("gpt-6.2-sol", &[
+        ("api_name", Text("openai/gpt-6.2-sol")),
         ("async_tools", Flag(true)),
+        ("step_call", Flag(true)),
         ("vision", Flag(true)),
-        ("display_name", Text("GPT-6 Sol")),
-        // Accepts every level from none to max; `low` matches the table.
+        ("display_name", Text("GPT-6.2 Sol")),
+        // Accepts low to max (refuses none and minimal); `low` matches the
+        // table. Replaced GPT-6 Sol 2026-12-19, as 6.3 Astra did 6 Astra.
         ("effort", Text("low")),
         ("coder_effort", Text("medium")),
         ("coder_max_tokens", Number(16000)),
     ]),
     // GPT-6.1 Terra behaves like the GPT-6 entries (probed 2026-11-04): on
-    // chat/completions it gave the notes call alone three turns in a row, and
-    // the async Responses route batches the whole step. The plain route: its
-    // `:batch` twin is refused (see gemini-4-argon).
+    // chat/completions it gave the notes call alone three turns in a row. The
+    // plain route: its `:batch` twin is refused (see gemini-4-argon).
     ("gpt-6.1-terra", &[
         ("api_name", Text("openai/gpt-6.1-terra")),
         ("async_tools", Flag(true)),
+        ("step_call", Flag(true)),
         ("vision", Flag(true)),
         ("display_name", Text("GPT-6.1 Terra")),
         ("effort", Text("low")),

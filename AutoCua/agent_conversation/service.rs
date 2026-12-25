@@ -98,6 +98,7 @@ use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PySet, PyStri
 use regex::Regex;
 use serde_json::json;
 
+use crate::browser::agent::main_driver::view::{text_parts, IMAGE_TEXT};
 use crate::coder::{dumps, dumps_pretty, py_rstrip, py_splitlines, py_strip, read_text};
 
 /// A Coder chat's bridge note is one `insight` call whose id starts with
@@ -1506,13 +1507,16 @@ fn stripped(x: Bound<'_, PyAny>) -> PyResult<String> {
     Ok(py_strip(&str_text(&or_str(x)?)?).to_string())
 }
 
-/// _render_tool_calls: a native assistant turn's tool_calls, readable.
-fn render_tool_calls(calls: &Bound<'_, PyAny>, coder: bool) -> PyResult<String> {
+/// _render_tool_calls: a native assistant turn's tool_calls, readable. The
+/// notes are shown when the turn has them: Fast has its `memory` call alone.
+/// `seen` is what a browser step's screenshot showed, which comes first.
+fn render_tool_calls(calls: &Bound<'_, PyAny>, seen: &str, coder: bool) -> PyResult<String> {
     if coder {
         return render_coder_calls(calls);
     }
     let py = calls.py();
     let (mut thinking, mut memory, mut next_goal) = (String::new(), String::new(), String::new());
+    let (mut noted, mut fast) = (false, false);
     let actions = PyList::empty(py);
     for tc in or_list(calls.clone())?.try_iter()? {
         let tc = tc?;
@@ -1522,6 +1526,9 @@ fn render_tool_calls(calls: &Bound<'_, PyAny>, coder: bool) -> PyResult<String> 
             args = PyDict::new(py).into_any();
         }
         let args = dict_of(&args)?;
+        for note in ["thinking", "memory", "next_goal"] {
+            noted |= args.contains(note)?;
+        }
         let step_thinking = stripped(args.call_method1("pop", ("thinking", ""))?)?;
         let step_memory = stripped(args.call_method1("pop", ("memory", ""))?)?;
         let step_next_goal = stripped(args.call_method1("pop", ("next_goal", ""))?)?;
@@ -1535,14 +1542,27 @@ fn render_tool_calls(calls: &Bound<'_, PyAny>, coder: bool) -> PyResult<String> 
             next_goal = step_next_goal;
         }
         let name = or_str(get(&function, "name")?)?;
+        if name.eq("memory")? {
+            fast = true; // the call is its note, shown above the actions
+            continue;
+        }
         actions.append(action_of(&name, &args)?)?;
     }
     let rendered = PyDict::new(py);
-    rendered.set_item("thinking", if thinking.is_empty() { "skipped" } else { thinking.as_str() })?;
-    if !memory.is_empty() {
-        rendered.set_item("memory", memory)?;
+    if !seen.is_empty() {
+        rendered.set_item(IMAGE_TEXT, seen)?;
     }
-    rendered.set_item("next_goal", next_goal)?;
+    if noted {
+        if !fast || !thinking.is_empty() {
+            rendered.set_item("thinking", if thinking.is_empty() { "skipped" } else { thinking.as_str() })?;
+        }
+        if !memory.is_empty() {
+            rendered.set_item("memory", memory)?;
+        }
+        if !fast || !next_goal.is_empty() {
+            rendered.set_item("next_goal", next_goal)?;
+        }
+    }
     rendered.set_item("action", actions)?;
     json_dumps(py, rendered.as_any(), true, false)
 }
@@ -1596,7 +1616,8 @@ fn render_persisted_step(entry: &Bound<'_, PyAny>, coder: bool) -> PyResult<Stri
         if calls.is_instance_of::<PyList>() && (d.contains("content")? || calls.is_truthy()?) {
             let content = str_text(&or_str(get(&d, "content")?)?)?;
             let tool_calls = d.get_item("tool_calls")?;
-            let mut block = render_tool_calls(&tool_calls, coder)?;
+            let seen = str_text(&or_str(get(&d, IMAGE_TEXT)?)?)?;
+            let mut block = render_tool_calls(&tool_calls, &seen, coder)?;
             if coder && !tool_calls.is_truthy()? {
                 block.clear();
             }
@@ -1856,8 +1877,9 @@ fn render_messages(
             continue;
         }
         if calls.is_truthy()? {
-            let block = render_tool_calls(&calls, coder)?;
-            content = if content.is_empty() { block } else { format!("{content}\n{block}") };
+            let (seen, words) = text_parts(&content);
+            let block = render_tool_calls(&calls, &seen, coder)?;
+            content = if words.is_empty() { block } else { format!("{words}\n{block}") };
         }
         out.text(format!("--- {role} ---"));
         out.text(content);
@@ -2106,6 +2128,17 @@ impl ConversationService {
         Ok(())
     }
 
+    /// index.json is read, changed and written back by more than one process at a
+    /// time: the app, its AI Browser, and the side panel's task in a process of its
+    /// own. Each read-change-write holds this file's lock, so no process writes its
+    /// copy over another's change. None when it cannot be had: unlocked, as before.
+    fn index_lock(&self, py: Python<'_>) -> Option<File> {
+        let path = fspath(&self.root(py).ok()?.div("index.lock").ok()?).ok()?;
+        let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).ok()?;
+        py.detach(|| file.lock()).ok()?;
+        Some(file)
+    }
+
     /// _touch_index with Rust options.
     #[allow(clippy::too_many_arguments)]
     fn touch<'py>(
@@ -2119,6 +2152,7 @@ impl ConversationService {
         run_pkg: Option<&Bound<'py, PyAny>>,
         agent_mode: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let _index_held = self.index_lock(py);
         let index = self.read_index(py)?;
         let now = now_secs(py)?;
         let existing = index.get_item(session_id.str()?)?;
@@ -2307,6 +2341,7 @@ impl ConversationService {
         recording: Option<&Bound<'py, PyAny>>,
         tabs: Option<&Bound<'py, PyAny>>,
         asks: Option<&Bound<'py, PyAny>>,
+        meta: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let existing = self.read_session(py, session_id)?;
         let prior_task = match &existing {
@@ -2365,7 +2400,7 @@ impl ConversationService {
         self.write_session(py, session_id, payload.as_any())?;
         let done_message = payload.as_any().get_item("done_message")?;
         // Reopen-view transcript: this run's request + how it ended (+ its video).
-        self.append_exchange(py, session_id, task, &done_message, status, recording, asks)?;
+        self.append_exchange(py, session_id, task, &done_message, status, recording, asks, meta)?;
 
         // TRUE memory log (debug): render the exact payload the model received.
         if let Some(messages) = last_messages {
@@ -2437,6 +2472,7 @@ impl ConversationService {
         if at.exists() {
             py.detach(move || rmtree(&at));
         }
+        let _index_held = self.index_lock(py);
         let index = self.read_index(py)?;
         if index.contains(session_id.str()?)? {
             index.del_item(session_id.str()?)?;
@@ -2855,8 +2891,11 @@ impl ConversationService {
     /// is the run's video folder in AutoCua_data/recordings, if it was
     /// recorded: the reopened chat shows that video again. `asks`: the
     /// questions the agent asked in the run (ask_user, user_choice) with the
-    /// answers, so the reopened chat shows them as they were.
-    #[pyo3(name = "_append_exchange", signature = (session_id, task, done_message, status, recording=None, asks=None))]
+    /// answers, so the reopened chat shows them as they were. `meta`: what the
+    /// run wrote (its to-do, its notes, the data it scraped), which the
+    /// extension's chat shows with the turn (ui/service.py _ext_meta).
+    #[pyo3(name = "_append_exchange", signature = (session_id, task, done_message, status, recording=None, asks=None, meta=None))]
+    #[allow(clippy::too_many_arguments)]
     fn append_exchange(
         &self,
         py: Python<'_>,
@@ -2866,6 +2905,7 @@ impl ConversationService {
         status: &Bound<'_, PyAny>,
         recording: Option<&Bound<'_, PyAny>>,
         asks: Option<&Bound<'_, PyAny>>,
+        meta: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
         let items = self.read_exchanges(py, session_id)?;
         let item = PyDict::new(py);
@@ -2881,6 +2921,11 @@ impl ConversationService {
         if let Some(asks) = asks {
             if asks.is_truthy()? {
                 item.set_item("asks", asks)?;
+            }
+        }
+        if let Some(meta) = meta {
+            if meta.is_truthy()? {
+                item.set_item("meta", meta)?;
             }
         }
         items.call_method1("append", (item,))?;
@@ -3062,7 +3107,7 @@ impl ConversationService {
     #[pyo3(signature = (session_id, assistant_messages, tool_responses, status, message, task,
                         last_messages=None, context_tokens=None, context_cap=None, run_pkg=None,
                         agent_mode=None, request_no=None, sub_agent_last_id=None, recording=None,
-                        tabs=None, asks=None))]
+                        tabs=None, asks=None, meta=None))]
     #[allow(clippy::too_many_arguments)]
     fn save_run<'py>(
         &self,
@@ -3083,6 +3128,7 @@ impl ConversationService {
         recording: Option<Bound<'py, PyAny>>,
         tabs: Option<Bound<'py, PyAny>>,
         asks: Option<Bound<'py, PyAny>>,
+        meta: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
         let saved = self.save_run_body(
             py,
@@ -3102,6 +3148,7 @@ impl ConversationService {
             recording.as_ref(),
             tabs.as_ref(),
             asks.as_ref(),
+            meta.as_ref(),
         );
         match saved {
             Ok(done) => Ok(Some(done)),
@@ -3146,13 +3193,14 @@ impl ConversationService {
     /// substance rides in the calls).
     ///
     /// `memory` is a MAIN-DRIVER tracking param, so it is rendered only when
-    /// present. coder=True (a Coder chat): the Rust coder's turn as its own
+    /// present, and a turn shows only the notes it has (Fast: `memory` alone,
+    /// or none). coder=True (a Coder chat): the Rust coder's turn as its own
     /// conversation log shows it, `insight` and `next_goal` being calls of
     /// their own, and only what the turn has: {insight, next_goal, action}.
     #[staticmethod]
     #[pyo3(name = "_render_tool_calls", signature = (calls, coder=None), text_signature = "(calls, coder=False)")]
     fn render_tool_calls_py(calls: &Bound<'_, PyAny>, coder: Option<&Bound<'_, PyAny>>) -> PyResult<String> {
-        render_tool_calls(calls, truthy(coder)?)
+        render_tool_calls(calls, "", truthy(coder)?)
     }
 
     /// (name, arguments dict) of one native tool call.

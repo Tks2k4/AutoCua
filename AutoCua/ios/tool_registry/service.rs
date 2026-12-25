@@ -385,9 +385,9 @@ fn upto_200_bytes(text: &str) -> String {
 /// (it is user-managed and never edited from here); this just puts the same
 /// words where a native tool call can read them. Built twice, each with NO
 /// per-call params (`track` stays {}) and a dedicated notes tool in front:
-/// quality mode the `reasoning` tool (thinking optional, memory + next_goal
-/// every step), fast mode the `memory` tool (`next_goal` alone). Both modes
-/// share each action tool's description text.
+/// quality mode `reasoning` (thinking optional, memory + next_goal every
+/// step), fast mode `memory` (one text). Both modes share each action tool's
+/// description text.
 ///
 /// iOS-specific vs the macOS registry: `scroll` and `vault` carry `value`
 /// (not macOS's `direction`), `click` has no `clicks` field, and `vault` /
@@ -448,11 +448,18 @@ fn main_tools<'py>(
             "        1. shell {\"value\": \"ls ~/Pictures/holiday | head -5\"}\n",
             "        2. shell {\"value\": \"osascript -e 'tell application \\\"Finder\\\" to get name of every file of desktop'\"}",
         )))?,
-        tool("todo_list", &[("value", "string")], constant!(py, "Create the ToDo task list (iteration 1 by default; you may also create/expand it later if complexity emerges). See <todo_capability>."))?,
+        tool("todo_list", &[("value", "string")], constant!(py, "Create the ToDo task list (iteration 1 by default; you may also create/expand it later if complexity emerges). See <todo_capability>. To re-word one line, use `rewrite_todo`."))?,
         tool("update_todo", &[("value", "string")], constant!(py, concat!(
             "Tasks are auto-numbered #1, #2, #3, etc. when saved.\n",
             "    1. Update a task only after it is confirmed complete via <agent_history> and the effect is visible in the latest input (image or any relevant tag); one item per call.\n",
             "    2. Example: update_todo {\"value\": \"1\"}",
+        )))?,
+        tool("rewrite_todo", &[("line", "string"), ("value", "string"), ("reason", "string")], constant!(py, concat!(
+            "Replace ONE ToDo line, by its number, when the screen or a result shows its proof cannot work here - the last option, only after the line could not be proved as written (see <todo_capability>).\n",
+            "    1. Format: rewrite_todo {\"line\": \"<task_number>\", \"value\": \"- [ ] <part>: <what will show that it holds>\", \"reason\": \"<in a few words: what the screen or the result showed that the line does not say>\"}\n",
+            "    2. `value` is the new line in the ToDo's own format, and it must always point at <user_request>, never drift from it: the part stays in the request's words, only what proves it changes, never to make the line easier to tick.\n",
+            "    3. The line keeps its number and is open again, with your reason shown beside it; the other lines keep their numbers. An empty `value` removes the line: only for a line the request never asked for.\n",
+            "    4. Example: rewrite_todo {\"line\": \"1\", \"value\": \"- [ ] Netflix is updated: its App Store page shows Open in place of Update\", \"reason\": \"the Updates list is empty and names no app\"}",
         )))?,
         tool("vault", &[("id", "integer"), ("value", "string")], constant!(py, concat!(
             "Fill a field with a login the user saved for the app in front: the runtime types it for you, and the value itself never reaches you.\n",
@@ -633,26 +640,22 @@ fn build<'py>(m: &Bound<'py, PyModule>) -> PyResult<()> {
     // the controller is untouched.
     //
     // In quality mode a `reasoning` tool carries the step's notes (thinking,
-    // memory, next_goal) and every action tool carries only its own fields; in
-    // fast mode a `memory` tool carries `next_goal` alone (see
-    // MAIN_NOTES_FIELDS_FAST). tool_choice is forced (required / {"type": "any"} /
-    // mode="ANY"), so a text-only step is unrepresentable; the text channel remains
-    // for free prose only.
+    // memory, next_goal) and every action tool carries only its own fields.
+    // In fast mode a `memory` tool carries them as one text (see
+    // MAIN_NOTES_FIELDS_FAST).
+    // tool_choice is forced (required / {"type": "any"} / mode="ANY"), so a
+    // text-only step is unrepresentable; the text channel remains for free
+    // prose only.
     // ---------------------------------------------------------------------------
 
-    // Fast mode's notes tool is named `memory` and carries ONE field: `next_goal`.
-    // thinking and the quality `memory` field are dropped ENTIRELY rather than left
-    // required-but-empty - a required field is an invitation to fill it, and every
-    // token spent narrating a plan is a token not spent on the action, which is
-    // the whole point of fast mode. next_goal alone carries the verdict, the forward
-    // plan (Now / Plan / Then) and the Expect guard (fast_system_prompt.md has no
-    // <memory> section: its rules are the <next_goal> section).
-    let fields = display(py, &[("next_goal", note_field(py, "Follow <next_goal> - if the last action FAILED verification, open with one short clause naming the failure (skip it entirely when it passed). Then the context that matters next: current app/screen state, key ids used with their (element_name/type/value), and any tool name + purpose + important result. Then the forward plan: \"Now: <immediate step> (ToDo: <task_name>). Plan: <next 2-3 steps>. Then: <very next step>.\" END with the predicted visible change of THIS step's action prefixed \"Expect:\", so the next step can verify against the new screenshot. 3-5 concise lines.")?.as_any())])?;
+    // Fast mode's notes tool is `memory`, one text in three labeled parts: what
+    // the last step's calls really did, what to carry on from this screen, and
+    // the next goal (<memory> in fast_system_prompt.md).
+    let fields = display(py, &[("memory", note_field(py, "Follow <memory>, all three parts, every step: \"Last step worked | failed | unclear: <what the screen or the result shows>. Carry: <critical information shown now that the task needs later, copied exactly>. Next goal: <what you do in this turn>, so that <the change the next screenshot must show> → then <the move after it>.\" 2-5 tight lines.")?.as_any())])?;
     store(m, "MAIN_NOTES_FIELDS_FAST", &fields)?;
 
-    // The MAIN DRIVER's `reasoning` tool fields (quality mode; fast mode's
-    // `memory` tool carries `next_goal` alone, see MAIN_NOTES_FIELDS_FAST): the
-    // macOS driver's design in iPhone/iPad terms. The verdict is judged on the
+    // The MAIN DRIVER's `reasoning` tool fields (quality mode; fast mode's are
+    // above): the macOS driver's design in iPhone/iPad terms. The verdict is judged on the
     // CURRENT screenshot for a UI action and on the returned result for a tool
     // action (web, shell, video_player), targets are named by name/role in
     // `next_goal` and locked to fresh [id]s in `memory`'s Targets line every
@@ -690,13 +693,15 @@ fn build<'py>(m: &Bound<'py, PyModule>) -> PyResult<()> {
     // MAIN_NOTES_TOOL_FAST = _tool("memory", MAIN_NOTES_FIELDS_FAST, r"""...""")
     let make = name(m, "_tool")?;
     let fields = name(m, "MAIN_NOTES_FIELDS_FAST")?;
-    let description = PyString::new(py, r#"Your notes to yourself for this step. Call it FIRST in every step, then the calls that do the work, all in the same turn. The harness does nothing with it (its result is just `ok`), but the call is replayed in <agent_history>, so your future self can read what you knew and planned at every step.
-- One field, `next_goal`, filled every step: key context, the forward plan (Now / Plan / Then) and the Expect guard the next step verifies against (see <next_goal>). There is no thinking field: the reasoning stays silent (see <silent_reasoning>).
-- Every step resolves the plan's targets to fresh [id]s from the CURRENT <element_tree> and names them in `next_goal` before acting.
-- A keypad PIN `vault` (id 0, value "pin") stays the only action call of its turn: `memory`, then `vault`, nothing else. Not used on the `done` step: `done` is always the only call of its turn.
-- Format: memory {"next_goal": "..."}
-- Example:
-  memory {"next_goal": "App Store Search tab open; search field id 19 (element_name='Search', type='searchfield'), search button id 21 (element_name='Search', type='button'). Now: tap id 19, type 'Netflix', tap id 21 (ToDo: Update Netflix). Plan: open its page -> tap Update. Then: tap the Netflix row. Expect: results list shows the Netflix app row."}"#);
+    let description = PyString::new(py, r#"Your one note for this step: a log entry, not an action. It has no result and nothing waits on it, so it NEVER ends a turn: emit it FIRST, and in the SAME turn the calls that do its "Next goal". A turn holding only this call is wasted. It is replayed in <agent_history>: your later steps know what came of each step, what you found and what you were about to do only from here.
+- One text, three parts, all of them every step, in this order (see <memory>):
+  1. "Last step worked: / failed: / unclear:" what the last step's calls really did, judged on the CURRENT screenshot, or on the returned result for work the screen does not show (`web`, `shell`, `video_player`). First step: "Task start."
+  2. "Carry:" the critical information the screen or a result shows now and the task needs later, copied exactly. Nothing new: "nothing new".
+  3. "Next goal:" what you do in this turn, its targets by name (an [id] is new on every scan), and the visible change that must come of it.
+- A keypad PIN `vault` (id 0, value "pin") stays the only action call of its turn: `memory`, then `vault`, nothing else.
+- Not used on the `done` step: `done` is always the only call of its turn.
+- Format: memory {"memory": "Last step worked: ... Carry: ... Next goal: ..., so that ... → then ..."}
+- Example: memory {"memory": "Last step worked: the airline's mail is open in Mail. Carry: flight AB 142, 14 March, departs 09:35, terminal 5. Next goal: open Calendar (ToDo: add the flight), so that it shows the current month → then add an event on 14 March with these values."}"#);
     let made = make.call1((intern!(py, "memory"), fields, description))?;
     store(m, "MAIN_NOTES_TOOL_FAST", &made)?;
 
@@ -708,16 +713,14 @@ fn build<'py>(m: &Bound<'py, PyModule>) -> PyResult<()> {
     for (key, notes) in [("MAIN_TOOLS", "MAIN_REASONING_TOOL"), ("MAIN_TOOLS_FAST", "MAIN_NOTES_TOOL_FAST")] {
         let make = name(m, "_main_tools")?;
         let track = PyDict::new(py);
-        let notes = name(m, notes)?;
-        let made = make.call((track,), Some(&keyword(py, "notes", notes)?))?;
+        let made = make.call((track,), Some(&keyword(py, "notes", name(m, notes)?)?))?;
         store(m, key, &made)?;
     }
 
     // Per-action defaults for the main driver - guarantees route_action receives
     // every field of an action, even if the model omits an optional-feeling one.
-    // Doubles as the field whitelist: fast mode's per-call `memory` is absent
-    // here, so it never reaches the controller. `reasoning` is listed so the
-    // parser accepts the call; the service pulls it out before routing.
+    // Doubles as the field whitelist. `reasoning` is listed so the parser
+    // accepts the call; the service pulls it out before routing.
     let empty = PyString::new(py, "").into_any();
     let zero = 0i32.into_pyobject(py)?.into_any();
     let none = py.None().into_bound(py);
@@ -738,15 +741,16 @@ fn build<'py>(m: &Bound<'py, PyModule>) -> PyResult<()> {
         ("shell", value_only()?.as_any()),
         ("todo_list", value_only()?.as_any()),
         ("update_todo", value_only()?.as_any()),
+        ("rewrite_todo", display(py, &[("line", &empty), ("value", &empty), ("reason", &empty)])?.as_any()),
         ("video_player", value_only()?.as_any()),
         ("scratchpad", value_only()?.as_any()),
         ("done", value_only()?.as_any()),
     ])?;
     store(m, "MAIN_ACTION_DEFAULTS", &defaults)?;
 
-    // Fast mode's notes tool is `memory` (next_goal alone) instead of `reasoning`;
-    // tool_calls_to_steps reads the defaults map to find the mode's notes tool.
-    let fast = display(py, &[("memory", display(py, &[("next_goal", &empty)])?.as_any())])?;
+    // Fast mode: the same map with `memory` in place of `reasoning`.
+    // tool_calls_to_steps reads it to find the mode's notes tool.
+    let fast = display(py, &[("memory", display(py, &[("memory", &empty)])?.as_any())])?;
     fast.update(without_reasoning(m)?.as_mapping())?;
     store(m, "MAIN_ACTION_DEFAULTS_FAST", &fast)?;
 

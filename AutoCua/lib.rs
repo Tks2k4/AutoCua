@@ -1999,8 +1999,8 @@ pub mod windows {
 }
 
 /// Linux's pieces that moved from Python (AutoCua/linux), its own files in
-/// its own folders: the controller's scratchpad and todo list, and the tool
-/// registry.
+/// its own folders: the controller's scratchpad, todo list and shell file,
+/// and the tool registry.
 pub mod linux {
     use pyo3::prelude::*;
 
@@ -2013,6 +2013,15 @@ pub mod linux {
         pub mod task_tracker {
             pub mod service;
         }
+        /// The controller's tools that are Rust. Linux only: they are
+        /// Linux's own calls.
+        #[cfg(target_os = "linux")]
+        pub mod tool {
+            /// shell: what the shell tool runs its commands through on the
+            /// Agent screen, and the program of the gtk-launch, gtk4-launch,
+            /// gio and xdg-open its commands get there (view.py uses it).
+            pub mod shell;
+        }
     }
     /// Every tool the computer-use agent can call on Linux, and its
     /// LLMManager (which sends the screenshot to the model as JPEG).
@@ -2023,7 +2032,9 @@ pub mod linux {
     /// This part's name in sys.modules (AutoCua.agent_native.linux...).
     pub const NATIVE: &str = "AutoCua.agent_native.linux";
 
-    /// Fills the linux part.
+    /// Fills the linux part: what every system has, then on Linux the
+    /// controller's shell file, also put in sys.modules under its full name
+    /// (view.py and the Agent screen's launchers import it from there).
     pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         crate::system_part::register(
             m,
@@ -2031,7 +2042,21 @@ pub mod linux {
             controller::scratchpad::service::register,
             controller::task_tracker::service::register,
             tool_registry::service::register,
-        )
+        )?;
+        #[cfg(target_os = "linux")]
+        {
+            let py = m.py();
+            let shell = PyModule::new(py, &format!("{NATIVE}.controller.tool.shell"))?;
+            controller::tool::shell::register(&shell)?;
+            let tool = PyModule::new(py, &format!("{NATIVE}.controller.tool"))?;
+            tool.add("shell", &shell)?;
+            m.getattr("controller")?.setattr("tool", &tool)?;
+            let modules = py.import("sys")?.getattr("modules")?;
+            for (name, module) in [("tool", &tool), ("tool.shell", &shell)] {
+                modules.set_item(format!("{NATIVE}.controller.{name}"), module)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -2303,6 +2328,7 @@ pub mod universal_tool {
         pub mod groq_search;
         pub mod openrouter;
         pub mod perplexity_search;
+        pub mod sofya_search;
         pub mod specstream_search;
 
         /// Fills AutoCua.agent_native.web: the WebService class.
@@ -2468,6 +2494,14 @@ pub mod memory_compression {
     }
 }
 
+/// The image-to-text agent (AutoCua/image_to_text): the small second agent
+/// beside the browser agent, and beside every agent in fast mode, which turns
+/// each step's screenshot into text for its history. Python gets it from the
+/// agent it works beside (its `images`), so it registers nothing.
+pub mod image_to_text {
+    pub mod service;
+}
+
 /// The chat memory (AutoCua/agent_conversation): the desktop app's chats,
 /// index.json and one folder per chat, saved, resumed and rendered, and the
 /// one-time move of old chats out of the install folder.
@@ -2516,6 +2550,16 @@ pub mod ai_browser {
 #[path = "agent_screen/windows/Win_CUA.rs"]
 pub mod agent_screen;
 
+/// Agent screen on Linux (AutoCua/agent_screen/linux/Linux_CUA.rs): Xvfb, the
+/// X server with no monitor, started and kept, the key a program needs to
+/// open on it and its picture, called from agent_screen/linux/service.py. It
+/// runs inside the app, as the Windows one above does: no program of its own
+/// is built for it. Linux only: the file is Linux's own calls, and the other
+/// systems' builds leave it out.
+#[cfg(target_os = "linux")]
+#[path = "agent_screen/linux/Linux_CUA.rs"]
+pub mod agent_screen;
+
 /// The module: one part per agent, one for the web tool, one for memory
 /// compression and one for the chat memory, each also put in sys.modules
 /// under its full name, so `from AutoCua.agent_native.browser import
@@ -2549,6 +2593,14 @@ fn agent_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     }
     // Agent screen's second desktop, on Windows only (agent_screen above).
     #[cfg(windows)]
+    {
+        let part = PyModule::new(py, "agent_screen")?;
+        agent_screen::register(&part)?;
+        m.add_submodule(&part)?;
+        modules.set_item("AutoCua.agent_native.agent_screen", &part)?;
+    }
+    // Agent screen on Linux (the Linux agent_screen above), on Linux only.
+    #[cfg(target_os = "linux")]
     {
         let part = PyModule::new(py, "agent_screen")?;
         agent_screen::register(&part)?;

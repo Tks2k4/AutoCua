@@ -6,9 +6,9 @@
 // request here for the part that touches the browser, and this file does what the
 // Rust tool does over CDP, with the same commands and the same parameters:
 //
-//   click, input, keyboard, scroll   trusted input through chrome.debugger: the same
-//                                    Input.* commands as controller/{click,input,
-//                                    keyboard,scroll}/service.rs
+//   click, input, keyboard, scroll,  trusted input through chrome.debugger: the same
+//   ground_click, ground_drag        Input.* commands as controller/{click,input,
+//                                    keyboard,scroll,ground}/service.rs
 //   run_script                       Runtime.evaluate through chrome.debugger, exempt
 //                                    from the page's CSP like the real tool (controller/
 //                                    run_script/service.rs)
@@ -640,6 +640,155 @@ function toolsKeysOf(msg) {
   });
 }
 
+// ============================================================ at a point (ground/service.rs)
+
+function toolsPoint(p) {
+  if (!Array.isArray(p) || p.length !== 2 || p.some((v) => typeof v !== "number")) {
+    throw new Error("the request needs a point: [x, y] in CSS px");
+  }
+  return p;
+}
+
+/// ground/service.rs ask(): one of that file's page tests, its answer.
+async function toolsAsk(tabId, expression) {
+  const r = await toolsCdp(tabId, "Runtime.evaluate", { expression: String(expression), returnByValue: true }).catch(() => null);
+  return r && r.result && typeof r.result.value === "string" ? r.result.value : null;
+}
+
+const TOOLS_NO_ANSWER = "!a page that did not answer";
+
+/// ground/service.rs type_text(): "\n" presses Enter and "\t" Tab. Into a "field" the rest goes
+/// in whole; anywhere else (`goes`) every character is a key press, and the first one in a
+/// cell is given the time to open the cell's editor. After a Tab or Enter the focus is looked
+/// at (`next`), and the typing stops where no text goes in, or after `limitMs`: `typed` is how
+/// many characters went in before that, `why` what the Rust side makes its message of.
+async function toolsTypeText(tabId, text, goes, next, [, openMs, lookMs, limitMs]) {
+  const form = goes === "field", started = performance.now(), chars = [...text];
+  let run = "", keys = !form, first = true, opens = true;
+  const put = async () => {
+    if (run) await toolsCdp(tabId, "Input.insertText", { text: run });
+    run = "";
+  };
+  for (let n = 0; n < chars.length; n++) {
+    if (performance.now() - started >= limitMs) {
+      await put();
+      return { opens, typed: n, why: "too long" };
+    }
+    const c = chars[n];
+    const leaves = c === "\n" || c === "\r" || c === "\t";
+    const name = c === "\t" ? "tab" : leaves ? "enter" : !keys ? "" : c === " " ? "space" : c;
+    const key = name && toolsResolveKey(name);
+    if (!key) {
+      run += c;
+      continue;
+    }
+    await put();
+    await toolsKeyEvent(tabId, "keyDown", key, 0);
+    await toolsKeyEvent(tabId, "keyUp", key, 0);
+    const pressed = performance.now();
+    if (leaves && n + 1 < chars.length) {
+      if (!form) await toolsSleep(lookMs);
+      for (;;) {
+        const now = (await toolsAsk(tabId, next)) ?? TOOLS_NO_ANSWER;
+        if (now === "field" || now === "keys") {
+          // In a form the next field may want the other way: a date after a name.
+          if (form) keys = now === "keys";
+          break;
+        }
+        // The next cell, or the page itself: its editor opens at the next key.
+        if (now === "" && !form) break;
+        if (performance.now() - pressed >= openMs) return { opens, typed: n + 1, why: now };
+        await toolsSleep(lookMs);
+      }
+    } else if (keys && !leaves && first && opens) {
+      for (;;) {
+        await toolsSleep(lookMs);
+        const now = await toolsAsk(tabId, next);
+        opens = now === "field" || now === "keys";
+        if (opens || performance.now() - pressed >= openMs) break;
+      }
+      if (!opens && goes !== "drawn") return { opens, typed: n, why: "no editor" };
+    }
+    first = leaves;
+  }
+  await put();
+  return { opens };
+}
+
+/// ground/service.rs write_at(): click the point and type there. `note`, `ask` and `next` are
+/// that file's page test (TYPING_GOES), sent along, as are its waits (`ms`); returns what
+/// took the text ("drawn": the page itself; "!what": nothing did, and nothing was typed) and
+/// where the typing had to stop, if it did.
+async function toolsWriteAt(tabId, msg) {
+  const [x, y] = toolsPoint(msg.at);
+  const [drawnMs, , lookMs] = msg.ms;
+  await toolsAsk(tabId, msg.note);
+  await toolsPress(tabId, [x, y, 0, 0], 0, 1);
+  const clicked = performance.now();
+  let goes;
+  for (;;) {
+    goes = (await toolsAsk(tabId, msg.ask)) ?? TOOLS_NO_ANSWER;
+    const wait = goes === "field" || goes === "keys" ? 0 : goes[0] === "!" ? TOOLS_FOCUS_WAIT_MS : drawnMs;
+    if (performance.now() - clicked >= wait) break;
+    await toolsSleep(lookMs);
+  }
+  if (goes[0] === "!") return { goes };
+  const { opens, typed, why } = await toolsTypeText(tabId, String(msg.text), goes, msg.next, msg.ms);
+  return { goes: opens ? "keys" : goes, typed, why };
+}
+
+/// ground/service.rs STEP_SECONDS and NUDGE_PX: one move a frame; the first, small one.
+const TOOLS_DRAG_STEP_MS = 16;
+const TOOLS_DRAG_NUDGE_PX = 5;
+
+/// ground/service.rs carry(): hold the button at `from`, carry it to `to`, let it go there.
+/// `ms`: still at the start, the way over, still at the end. The drawn arrow goes along when
+/// there is one (`arrow`), told and never waited for. However it ends, the button is let go.
+async function toolsDrag(tabId, from, to, [grab, way, drop], arrow) {
+  const mouse = (type, [x, y], down) => {
+    const p = { type, x, y, buttons: down ? 1 : 0 };
+    if (down || type === "mouseReleased") p.button = "left";
+    if (type !== "mouseMoved") p.clickCount = 1;
+    return toolsCdp(tabId, "Input.dispatchMouseEvent", p);
+  };
+  const draw = (op, x, y) => {
+    if (arrow) toolsRunInPage(tabId, toolsCursorCall, [op, x, y, ""]).catch(() => {});
+  };
+  const along = (k) => [from[0] + (to[0] - from[0]) * k, from[1] + (to[1] - from[1]) * k];
+  let at = from, failed = null;
+  await mouse("mouseMoved", from, false);
+  draw("down", null, null);
+  try {
+    await mouse("mousePressed", from, true);
+    await toolsSleep(grab);
+    const nudge = Math.min(TOOLS_DRAG_NUDGE_PX / Math.hypot(to[0] - from[0], to[1] - from[1]), 0.5);
+    at = along(nudge);
+    await mouse("mouseMoved", at, true);
+    draw("tap", to[0], to[1]);
+    const start = performance.now();
+    for (;;) {
+      const sent = performance.now();
+      const t = Math.min((sent - start) / way, 1);
+      // The arrow's own curve, a cubic ease-out: quick off the mark, slow into the drop.
+      at = along(Math.max(1 - (1 - t) ** 3, nudge));
+      await mouse("mouseMoved", at, true);
+      if (t >= 1) break;
+      // Chrome answers a move with the frame that showed it: most of the step is over.
+      const rest = TOOLS_DRAG_STEP_MS - (performance.now() - sent);
+      if (rest > 0) await toolsSleep(rest);
+    }
+    await toolsSleep(drop);
+    // Once more over the target: a drop zone hears "enter" on the first move over it, and
+    // says yes to the drop only on the next.
+    await mouse("mouseMoved", to, true);
+  } catch (e) {
+    failed = e;
+  }
+  await mouse("mouseReleased", at, false).catch((e) => { failed = failed || e; });
+  draw("up", null, null);
+  if (failed) throw failed;
+}
+
 // ============================================================ scrolling (scroll/service.rs)
 
 /// scroll/service.rs wheel(): move the pointer over the centre of `rect`, then turn the
@@ -1009,18 +1158,16 @@ async function toolsHistory(tabId, delta) {
 /// (single_tab) never puts it on show: two tabs, and an empty page to look at (measured
 /// on Windows, Chrome 157, which stayed running with no window after its last one was
 /// closed, so closing the window between two runs was enough).
-async function toolsWindow(url, full) {
+async function toolsWindow(url) {
   for (let i = 0; i < 12; i++) {
     const all = await chrome.windows.getAll({ windowTypes: ["normal"] }).catch(() => []);
     const front = all.find((w) => w.focused) || all[0];
     if (front) {
-      await toolsNotWholeScreen(front, full);
       return { id: front.id, tab: null };
     }
     await toolsSleep(250);
   }
   const made = await chrome.windows.create({ url: url || "about:blank", focused: true, type: "normal" });
-  await toolsNotWholeScreen(made, full);
   return { id: made.id, tab: (made.tabs || [])[0] || null };
 }
 
@@ -1029,69 +1176,9 @@ async function toolsWindowId() {
   return (await toolsWindow()).id;
 }
 
-/// The browser the agent works in is a window, never the whole screen (the owner,
-/// 2026-10-20: "should not be like full screen, more like this size"). Chrome brings a
-/// window back the way it last was, so one left maximised or in full screen came back
-/// covering everything: that one goes back to a normal window, at its own normal size
-/// (the person's), or at TOOLS_WINDOW_SHARE of the screen, centred, when that is the
-/// whole screen too. A window the person sized is left as it is. Once per worker, so a
-/// person who maximises it during a run keeps it. Best-effort: it never fails a tool.
-///
-/// `full` is the run's own word (run_agent(fullscreen=True): browser.rs `fullscreen`, on
-/// every new_tab and on the tab put on show). It asks the other way: the system's own
-/// full screen, on whatever display the window is on, so no size is named. The window
-/// has it for as long as that run is on: nothing here places it meanwhile (the cover, an
-/// agent beside it without the flag), and it goes back to a window when the last agent
-/// lets go (toolsWindowBack), so the next run, and Chrome's next start, find a window.
-const TOOLS_WINDOW_SHARE = { width: 0.76, height: 0.96 };
-let toolsWindowPlaced = false;
-let toolsWindowFull = null; // the id of the window a run put in full screen
-async function toolsNotWholeScreen(win, full) {
-  if (full === true && win) {
-    toolsWindowFull = win.id;
-    if (win.state !== "fullscreen") await chrome.windows.update(win.id, { state: "fullscreen" }).catch(() => {});
-    return;
-  }
-  if (toolsWindowFull !== null) return;
-  if (toolsWindowPlaced || !win) return;
-  toolsWindowPlaced = true;
-  if (win.state !== "maximized" && win.state !== "fullscreen") return;
-  try {
-    // a maximised (or full-screen) window is the size of the screen
-    const whole = win.width * win.height;
-    await chrome.windows.update(win.id, { state: "normal" });
-    // leaving full screen is animated (macOS): sized once it is out
-    let now = null;
-    for (let i = 0; i < 40; i++) {
-      now = await chrome.windows.get(win.id).catch(() => null);
-      if (!now || now.state === "normal") break;
-      await toolsSleep(50);
-    }
-    if (!now || now.state !== "normal") return;
-    // By area: full screen also covers the menu bar, so a window that fills only the
-    // rest of the screen is still the whole screen.
-    if (now.width * now.height < whole * 0.85) return;   // its own normal size
-    // its normal size is the whole screen too: TOOLS_WINDOW_SHARE of that, centred
-    const width = Math.round(now.width * TOOLS_WINDOW_SHARE.width);
-    const height = Math.round(now.height * TOOLS_WINDOW_SHARE.height);
-    await chrome.windows.update(win.id, {
-      left: now.left + Math.round((now.width - width) / 2),
-      top: now.top + Math.round((now.height - height) / 2),
-      width,
-      height,
-    });
-  } catch (_) {
-    // a window that cannot be sized is still a window to work in
-  }
-}
-
-/// toolsLetGo, the last agent to go: the window a run put in full screen is a window again.
-async function toolsWindowBack() {
-  const id = toolsWindowFull;
-  if (id === null) return;
-  toolsWindowFull = null;
-  await chrome.windows.update(id, { state: "normal" }).catch(() => {});
-}
+/// The window stays the way the person has it: nothing here sizes, moves, maximises,
+/// restores or puts it in full screen (owner, 2026-12-21). browser.rs still sends
+/// `fullscreen` (run_agent(fullscreen=True)) on new_tab and activate; it is not read here.
 
 /// The agent's tabs in a tab group of their own, purple and named "AutoCua", one in each
 /// window, so the person sees which tabs the agent works in and leaves them be (owner,
@@ -1572,8 +1659,8 @@ async function toolsIncludeWave(tabId, pic) {
 /// browser.rs open_tab_impl(): a tab in the background, so the browser stays where the
 /// person left it. The caller shows it (activate) and navigates it. In a browser with no
 /// window, the tab is the one its new window comes with (toolsWindow).
-async function toolsNewTab(url, line, full) {
-  const win = await toolsWindow(url, full);
+async function toolsNewTab(url, line) {
+  const win = await toolsWindow(url);
   const tab = win.tab || await chrome.tabs.create({
     url: url || "about:blank", active: false, windowId: win.id, index: await toolsGroupEnd(win.id),
   });
@@ -1588,14 +1675,9 @@ async function toolsNewTab(url, line, full) {
 /// forward; the debugger goes on it now, so dialogs are heard from the start. Not while
 /// the person works in a tab of their own there (toolsPersonElsewhere): the tab stays
 /// behind and is the agent's all the same.
-async function toolsActivate(tabId, waitLoad, line, full) {
+async function toolsActivate(tabId, waitLoad, line) {
   const was = await chrome.tabs.get(tabId);
   const tab = (await toolsPersonElsewhere(was)) ? was : await chrome.tabs.update(tabId, { active: true });
-  // run_agent(fullscreen=True): a blank tab taken over never passed new_tab, so the tab
-  // put on show asks too (toolsNotWholeScreen). Without the flag nothing is asked here.
-  if (full === true) {
-    await toolsNotWholeScreen(await chrome.windows.get(tab.windowId).catch(() => null), true);
-  }
   toolsOurs.set(tabId, line || toolsOurs.get(tabId) || null);
   if (toolsGiven === tabId) toolsGiven = null; // taken (toolsInclude)
   toolsGroup(tabId);
@@ -1703,6 +1785,10 @@ const toolsScanFallback = {
     const r = await toolsCdp(tab.id, "Page.captureScreenshot", { format: "jpeg", quality: 75, captureBeyondViewport: false }, 10000);
     return `data:image/jpeg;base64,${r.data}`;
   },
+  // For every page: the cursor's bubble off it while the picture is taken, then back.
+  bubble(tabId, away) {
+    return toolsRunInPage(tabId, toolsCursorCall, [away ? "bubble_away" : "bubble_back", null, null, ""]).catch(() => false);
+  },
 };
 
 // ============================================================ the page after an action
@@ -1764,19 +1850,180 @@ function toolsSettlePage(QUIET, CAP, RING) {
 const TOOLS_ACTION_QUIET_MS = 80;
 const TOOLS_ACTION_SETTLE_CAP_MS = 600;
 
-async function toolsSettle(tabId) {
+async function toolsSettle(tabId, watch) {
   // Through the debugger, as controller/service.rs settle_after_action runs it over CDP:
   // a page that navigates away mid-wait ends the wait at once (its context is gone),
   // where a script injected into it was left waiting out the timer (measured: +1.3 s on
   // every click that loads a page). Any failure is "not settled", as there.
-  const expression = `(${toolsSettlePage.toString()})(${TOOLS_ACTION_QUIET_MS}, ${TOOLS_ACTION_SETTLE_CAP_MS}, ${JSON.stringify(TOOLS_RING_MARK)})`;
+  let expression = `(${toolsSettlePage.toString()})(${TOOLS_ACTION_QUIET_MS}, ${TOOLS_ACTION_SETTLE_CAP_MS}, ${JSON.stringify(TOOLS_RING_MARK)})`;
+  // The watchdog's look at the next action's element rides on the same call, the moment
+  // the page is quiet (controller/view.rs follow): no call of its own.
+  if (watch) expression += `.then(function (v) { var f = null; try { f = ${toolsWatchCall(watch.key, "follow", watch.ids)}; } catch (e) {} return [v, f]; })`;
+  let value = null;
   try {
     const r = await toolsCdp(tabId, "Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true },
       TOOLS_ACTION_SETTLE_CAP_MS + 900);
-    return r && r.result && typeof r.result.value === "string" ? r.result.value : null;
-  } catch (e) {
-    return null;
+    value = r && r.result ? r.result.value : null;
+  } catch (e) {}
+  const pair = watch && Array.isArray(value) ? value : [value, null];
+  const settled = typeof pair[0] === "string" ? pair[0] : null;
+  if (!watch) return { settled };
+  return { settled, watch: { top: pair[1] || null, inner: await toolsFollowFrames(tabId, watch) } };
+}
+
+// ============================================================ the watchdog
+
+/// controller/view.rs WATCH_PAGE, the same function (keep the two alike): the watchdog's
+/// side in the page. It runs in the page's top frame, in the page's own world (through the
+/// debugger, so the settle can read it too), and in another site's frame (executeScript).
+///   "watch"  arg [[id, x, y], ...], points in this frame: notes the element a press there
+///            hits, into open shadow roots and frames of the same site. Another site's
+///            frame there is noted itself, and the point inside it handed back in `deeper`
+///            ([place, [[id, x, y]], n]: n is its place in this run's own frame list).
+///   "frame"  arg [[place, points], ...]: "watch" in the frame at that place only.
+///   "follow" arg [id, ...]: how far each element this frame noted has moved since:
+///            {id: [dx, dy]}, or {id: null} when it is gone or hidden.
+/// A place is the frame's index in its parent's frames at each level ("1.0"), as
+/// toolsFrameFocus counts them. Positions are in this frame's own viewport.
+function toolsWatchPage(key, op, arg) {
+  function origin(f) {
+    var b = f.getBoundingClientRect(), s = f.ownerDocument.defaultView.getComputedStyle(f);
+    return [b.left + f.clientLeft + (parseFloat(s.paddingLeft) || 0), b.top + f.clientTop + (parseFloat(s.paddingTop) || 0)];
   }
+  function where(el) {
+    var b = el.getBoundingClientRect();
+    if (!b.width && !b.height) return null;
+    var x = b.left, y = b.top, w = el.ownerDocument.defaultView, f;
+    for (var k = 0; w && k < 10; k++) {
+      try { f = w.frameElement; } catch (e) { f = null; }
+      if (!f) break;
+      var o = origin(f);
+      x += o[0]; y += o[1];
+      w = f.ownerDocument.defaultView;
+    }
+    return [x, y];
+  }
+  function placeOf(w) {
+    var path = [];
+    try {
+      while (w !== w.parent) {
+        var up = w.parent, i = 0;
+        while (i < up.frames.length && up.frames[i] !== w) i++;
+        path.unshift(i);
+        w = up;
+      }
+    } catch (e) {
+      return null;
+    }
+    return path.join(".");
+  }
+  if (op === "follow") {
+    var m = window[key], out = {};
+    for (var j = 0; j < arg.length; j++) {
+      var e = m && m[arg[j]];
+      if (!e) continue;
+      var now = e[0].isConnected ? where(e[0]) : null;
+      out[arg[j]] = now ? [now[0] - e[1], now[1] - e[2]] : null;
+    }
+    return out;
+  }
+  if (op === "frame") {
+    var me = placeOf(window), mine = [];
+    for (var q = 0; q < arg.length; q++) if (arg[q][0] === me) mine = mine.concat(arg[q][1]);
+    if (!mine.length) return null;
+    arg = mine;
+  }
+  var store = Object.create(null), found = [], deeper = [], frames = [];
+  for (var i = 0; i < arg.length; i++) {
+    var id = String(arg[i][0]), x = arg[i][1], y = arg[i][2], d = document, el = null;
+    for (var depth = 0; depth < 10; depth++) {
+      var hit = d.elementFromPoint(x, y);
+      for (var s = 0; hit && hit.shadowRoot && s < 30; s++) {
+        var inner = hit.shadowRoot.elementFromPoint(x, y);
+        if (!inner || inner === hit) break;
+        hit = inner;
+      }
+      if (!hit) break;
+      el = hit;
+      if (el.tagName !== "IFRAME" && el.tagName !== "FRAME") break;
+      var o = origin(el), cd = null;
+      try { cd = el.contentDocument; } catch (e2) {}
+      x -= o[0]; y -= o[1];
+      if (cd) { d = cd; continue; }
+      var place = placeOf(el.contentWindow);
+      if (place !== null) { deeper.push([place, [[id, x, y]], frames.length]); frames.push(el); }
+      break;
+    }
+    var p = el && where(el);
+    if (p) { store[id] = [el, p[0], p[1]]; found.push(id); }
+  }
+  Object.defineProperty(window, key, { value: store, configurable: true, writable: true });
+  Object.defineProperty(window, key + "f", { value: frames, configurable: true, writable: true });
+  return { found: found, deeper: deeper };
+}
+
+/// toolsWatchPage as one expression for the debugger's Runtime.evaluate.
+function toolsWatchCall(key, op, arg) {
+  return `(${toolsWatchPage.toString()})(${JSON.stringify(String(key))}, ${JSON.stringify(op)}, ${JSON.stringify(arg)})`;
+}
+
+/// How long another site's frames get to answer the watchdog. A frame that never runs a
+/// script holds the whole call (TOOLS_FRAMES_MS); the watchdog is to cost nothing, so it
+/// waits far less and goes on without that frame.
+const TOOLS_WATCH_FRAMES_MS = 300;
+
+async function toolsWatchFrames(tabId, target, args) {
+  const ran = chrome.scripting.executeScript({
+    target: Object.assign({ tabId }, target), injectImmediately: true, func: toolsWatchPage, args,
+  });
+  const results = await Promise.race([ran.catch(() => null), toolsSleep(TOOLS_WATCH_FRAMES_MS).then(() => null)]);
+  return results || [];
+}
+
+/// controller/view.rs watch(), the extension's way: the page's own run through the
+/// debugger, then the frames of other sites the points fall in, one level at a time.
+/// { found: [id, ...], frames: {id: [frameId, ...]} }, or null when the page could not say.
+async function toolsWatch(tabId, key, points) {
+  let top = null;
+  try {
+    const r = await toolsCdp(tabId, "Runtime.evaluate", { expression: toolsWatchCall(key, "watch", points), returnByValue: true }, 1000);
+    top = r && r.result ? r.result.value : null;
+  } catch (e) {}
+  if (!top || !Array.isArray(top.found)) return null;
+  const frames = {};
+  let jobs = top.deeper || [];
+  for (let level = 0; level < 4 && jobs.length; level++) {
+    const byPlace = {};
+    for (const [place, pts] of jobs) (byPlace[place] = byPlace[place] || []).push(...pts);
+    const results = await toolsWatchFrames(tabId, { allFrames: true }, [String(key), "frame", Object.entries(byPlace)]);
+    jobs = [];
+    for (const r of results) {
+      const v = r && r.result;
+      if (!v || !Array.isArray(v.found)) continue;
+      for (const id of v.found) (frames[id] = frames[id] || []).push(r.frameId);
+      jobs.push(...(v.deeper || []));
+    }
+  }
+  return { found: top.found, frames };
+}
+
+/// The watchdog's look inside the frames of other sites: what each frame named in
+/// watch.frames answers for watch.ids ([{id: [dx, dy]}, ...]).
+async function toolsFollowFrames(tabId, watch) {
+  const frameIds = Array.isArray(watch.frames) ? watch.frames.filter((f) => typeof f === "number") : [];
+  if (!frameIds.length) return [];
+  const results = await toolsWatchFrames(tabId, { frameIds }, [String(watch.key), "follow", watch.ids]);
+  return results.map((r) => r && r.result).filter(Boolean);
+}
+
+/// The watchdog's look with no settle to ride on (the action before it was a wait).
+async function toolsFollow(tabId, watch) {
+  let top = null;
+  try {
+    const r = await toolsCdp(tabId, "Runtime.evaluate", { expression: toolsWatchCall(watch.key, "follow", watch.ids), returnByValue: true }, 1000);
+    top = r && r.result ? r.result.value || null : null;
+  } catch (e) {}
+  return { top, inner: await toolsFollowFrames(tabId, watch) };
 }
 
 // ============================================================ a tab that froze or crashed
@@ -2211,7 +2458,6 @@ async function toolsLetGo(line, last = true) {
   try {
     await toolsLetGoNow(line, last);
   } finally {
-    if (last) await toolsWindowBack();
     for (const [id, l] of [...toolsOurs]) {
       if (l === line || last) toolsOurs.delete(id);
     }
@@ -2304,10 +2550,17 @@ function toolsCursorCall(op, x, y, text) {
   const w = window;
   switch (op) {
     case "to": return !!(w.__AutoCuaCursor && w.__AutoCuaCursor(x, y));
+    case "tap": return !!(w.__AutoCuaCursorTap && w.__AutoCuaCursorTap(x, y));
     case "down": w.__AutoCuaCursorDown && w.__AutoCuaCursorDown(); return true;
     case "up": w.__AutoCuaCursorUp && w.__AutoCuaCursorUp(); return true;
     case "place": w.__AutoCuaCursorPlace && w.__AutoCuaCursorPlace(x, y); return true;
     case "say": w.__AutoCuaSay && w.__AutoCuaSay(text); return true;
+    case "bubble_away":
+      // Answers once a frame without the bubble is drawn, or at once when there is no
+      // bubble, or no frame to wait for (a tab in the background).
+      if (!(w.__AutoCuaBubbleAway && w.__AutoCuaBubbleAway(true)) || document.hidden) return true;
+      return new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done(true))));
+    case "bubble_back": w.__AutoCuaBubbleAway && w.__AutoCuaBubbleAway(false); return true;
     case "hide": w.__AutoCuaCursorHide && w.__AutoCuaCursorHide(); return true;
     case "scrape_on": w.__AutoCuaScrapeGlow && w.__AutoCuaScrapeGlow(true); return true;
     case "scrape_off": w.__AutoCuaScrapeGlow && w.__AutoCuaScrapeGlow(false); return true;
@@ -2328,8 +2581,9 @@ async function toolsCursor(msg, line) {
   const x = typeof msg.x === "number" ? Math.round(msg.x * 10) / 10 : null;
   const y = typeof msg.y === "number" ? Math.round(msg.y * 10) / 10 : null;
   const text = typeof msg.text === "string" ? msg.text : "";
-  if (op === "to") {
-    if (typeof msg.tabId !== "number") throw new Error("cursor to: no tab");
+  // `tap` (fast mode): the same, sent without waiting for the answer.
+  if (op === "to" || op === "tap") {
+    if (typeof msg.tabId !== "number") throw new Error(`cursor ${op}: no tab`);
     const moved = await toolsRunInPage(msg.tabId, toolsCursorCall, [op, x, y, text]).catch(() => false);
     return { moved: !!moved };
   }
@@ -2390,6 +2644,15 @@ async function toolsHandle(msg, line) {
       await toolsChord(tab.id, keys);
       return { pressed: keys.map((k) => k.key) };
     }
+    case "ground_click": {
+      const tab = await toolsTab(msg);
+      return toolsWriteAt(tab.id, msg);
+    }
+    case "ground_drag": {
+      const tab = await toolsTab(msg);
+      await toolsDrag(tab.id, toolsPoint(msg.from), toolsPoint(msg.to), msg.ms, !!msg.arrow);
+      return { dragged: true };
+    }
     case "scroll": {
       const tab = await toolsTab(msg);
       await toolsWheel(tab.id, toolsRect(msg), Number(msg.dx) || 0, Number(msg.dy) || 0);
@@ -2431,10 +2694,10 @@ async function toolsHandle(msg, line) {
       return { status: (await chrome.tabs.get(tab.id)).status };
     }
     case "new_tab":
-      return toolsNewTab(msg.url ? String(msg.url) : "", line, msg.fullscreen);
+      return toolsNewTab(msg.url ? String(msg.url) : "", line);
     case "activate": {
       const tab = await toolsTab(msg);
-      return toolsActivate(tab.id, !!msg.wait_load, line, msg.fullscreen);
+      return toolsActivate(tab.id, !!msg.wait_load, line);
     }
     case "close_tab": {
       const tab = await toolsTab(msg);
@@ -2458,8 +2721,15 @@ async function toolsHandle(msg, line) {
     }
     case "settle": {
       const tab = await toolsTab(msg);
-      return { settled: await toolsSettle(tab.id) };
+      const watch = msg.watch && Array.isArray(msg.watch.ids) ? msg.watch : null;
+      return toolsSettle(tab.id, watch);
     }
+    // The watchdog (controller/view.rs watch, follow): the tab is the one the Rust side
+    // names, asked of nothing else, to cost nothing.
+    case "watch":
+      return { watch: await toolsWatch(typeof msg.tabId === "number" ? msg.tabId : (await toolsTab(msg)).id, msg.key, msg.points || []) };
+    case "follow":
+      return toolsFollow(typeof msg.tabId === "number" ? msg.tabId : (await toolsTab(msg)).id, msg);
     case "cursor":
       return toolsCursor(msg, line);
     case "frame": {

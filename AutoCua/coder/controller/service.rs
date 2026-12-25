@@ -3,13 +3,13 @@
 //! The port of the coder's path through mac/controller/view.py (the
 //! ControllerView class): route_action's flat path for the coder's tools
 //! (shell, read, grep, glob, write, replace, web, plan, todo_list,
-//! update_todo, wait, scratchpad, subagent, exit; and the app's Coder mode's
-//! user_choice and ask_user, which the mac coder has not), the subagent spawn (the
-//! mac minion) and the end-of-batch wait that turns each subagent's report
-//! into its call's result. The result dicts, their key order and texts, the
-//! early returns and the whole-batch error are the mac ones. Left out: the
-//! GUI services and tools, the old nested action format, the web animation
-//! and the UI events.
+//! update_todo, wait, scratchpad, subagent, exit; and rewrite_todo and the
+//! app's Coder mode's user_choice and ask_user, which the mac coder had not),
+//! the subagent spawn (the mac minion) and the end-of-batch wait that turns
+//! each subagent's report into its call's result. The result dicts, their key
+//! order and texts, the early returns and the whole-batch error are the mac
+//! ones. Left out: the GUI services and tools, the old nested action format,
+//! the web animation and the UI events.
 //!
 //! Changes from Python, on purpose:
 //! - a subagent that ends without a valid result file is reported with its
@@ -126,6 +126,18 @@ impl From<PyErr> for RouteErr {
 enum Slot {
     Done(Value),
     Pending { query: Value, mode: String, session_id: String },
+}
+
+impl Slot {
+    /// Its result when the run was stopped: a subagent ends without a report.
+    fn stopped(self) -> Value {
+        match self {
+            Slot::Done(result) => result,
+            Slot::Pending { query, mode, .. } => {
+                json!({"status": "stopped", "action": "subagent", "mode": mode, "query": query, "message": "Stopped by user"})
+            }
+        }
+    }
 }
 
 /// The subagent's modes: "workflow" maps the code, "critic" judges an edit.
@@ -263,14 +275,32 @@ impl ControllerView {
     /// One batch of actions, each a JSON object with "type" and its
     /// arguments (what tool_calls_to_steps gives), run in order. Returns the
     /// mac result: the one result, `{"status": "success", "action":
-    /// "multiple", "results": [...]}` for several, an early return's own
-    /// result (exit, a failed plan or scratchpad, a refused shell command),
-    /// or `{"status": "error", "message": ...}` when the batch fails as a
-    /// whole. The subagents at work are waited for at the batch's end.
+    /// "multiple", "results": [...]}` for several, exit's own result, or the
+    /// error of the action that ended the batch (a failed plan or scratchpad,
+    /// a refused shell command, `{"status": "error", "message": ...}` for any
+    /// other), with a result for every other action of it (each_result). The
+    /// subagents at work are waited for at the batch's end, a failed one's too.
     /// Err only for KeyboardInterrupt (or another non-Exception error),
     /// after every subagent child is stopped.
     pub fn route_action(&mut self, py: Python<'_>, actions: &[Value]) -> PyResult<Value> {
-        let error = match self.route(py, actions) {
+        let mut results: Vec<Slot> = Vec::new();
+        let routed = self.route(py, actions, &mut results);
+        let reply = self.reply(py, routed)?;
+        let stopped = reply.get("status").and_then(Value::as_str) == Some("stopped");
+        let failed = reply.get("status").and_then(Value::as_str) == Some("error");
+        if actions.len() < 2 || results.len() >= actions.len() || !(stopped || failed) {
+            return Ok(reply);
+        }
+        let ran = if stopped { Ok(results.into_iter().map(Slot::stopped).collect()) } else { self.reports(py, results) };
+        match ran {
+            Ok(ran) => Ok(each_result(actions, ran, reply)),
+            Err(e) => self.reply(py, Err(e)),
+        }
+    }
+
+    /// What route gave, an error made into its result.
+    fn reply(&mut self, py: Python<'_>, routed: Result<Value, RouteErr>) -> PyResult<Value> {
+        let error = match routed {
             Ok(result) => return Ok(result),
             Err(RouteErr::Msg(message)) => message,
             Err(RouteErr::Py(e)) if e.is_instance_of::<PyException>(py) => py_err_str(py, &e),
@@ -373,9 +403,10 @@ impl ControllerView {
         }
     }
 
-    fn route(&mut self, py: Python<'_>, actions: &[Value]) -> Result<Value, RouteErr> {
+    /// Every action in turn, then the reply. What each one returned is in
+    /// `results` when the batch ends early.
+    fn route(&mut self, py: Python<'_>, actions: &[Value], results: &mut Vec<Slot>) -> Result<Value, RouteErr> {
         self.reap_delivered(py);
-        let mut results: Vec<Slot> = Vec::new();
 
         for item in actions {
             let action_type = match item.get("type") {
@@ -492,6 +523,17 @@ impl ControllerView {
                     results.push(Slot::Done(row));
                 }
 
+                "rewrite_todo" => {
+                    // The tracker finds the line by its number and says what
+                    // it did, or why it did not
+                    let (line, value, reason) =
+                        (arg_str(item, "line", ""), arg_str(item, "value", ""), arg_str(item, "reason", ""));
+                    results.push(Slot::Done(match self.task_tracker.rewrite_task(&line, &value, &reason) {
+                        Ok(message) => json!({"status": "success", "action": "todo_rewritten", "message": message}),
+                        Err(message) => json!({"status": "error", "action": "todo_rewrite_failed", "message": message}),
+                    }));
+                }
+
                 "scratchpad" => {
                     let value = item.get("value").cloned().unwrap_or(Value::Null);
                     if !self.scratchpad_service.append_scratchpad(&py_str_of(&value)) {
@@ -606,19 +648,7 @@ impl ControllerView {
             py.check_signals()?;
         }
 
-        // The implicit await, only when subagents are at work, as on the mac:
-        // every one of them, this batch's and any carried over.
-        let completed = if self.subagent_tasks.is_empty() { Vec::new() } else { self.await_subagents(py)? };
-        let mut results: Vec<Value> = results
-            .into_iter()
-            .map(|slot| match slot {
-                Slot::Done(result) => result,
-                Slot::Pending { query, mode, session_id } => {
-                    subagent_report(query, &mode, completed.iter().find(|c| c.session_id == session_id))
-                }
-            })
-            .collect();
-        // Every report collected here goes now, a carried-over one too.
+        let mut results = self.reports(py, std::mem::take(results))?;
 
         if results.is_empty() {
             return Ok(json!({"status": "error", "message": "No valid action found"}));
@@ -629,6 +659,23 @@ impl ControllerView {
             }
         }
         Ok(json!({"status": "success", "action": "multiple", "results": results}))
+    }
+
+    /// A batch's results, each subagent's report in its place.
+    fn reports(&mut self, py: Python<'_>, results: Vec<Slot>) -> Result<Vec<Value>, RouteErr> {
+        // The implicit await, only when subagents are at work, as on the mac:
+        // every one of them, this batch's and any carried over.
+        let completed = if self.subagent_tasks.is_empty() { Vec::new() } else { self.await_subagents(py)? };
+        Ok(results
+            .into_iter()
+            .map(|slot| match slot {
+                Slot::Done(result) => result,
+                Slot::Pending { query, mode, session_id } => {
+                    subagent_report(query, &mode, completed.iter().find(|c| c.session_id == session_id))
+                }
+            })
+            .collect())
+        // Every report collected here goes now, a carried-over one too.
     }
 
     /// ask_user or user_choice (`kind`), the browser agent's two
@@ -1375,6 +1422,28 @@ fn stderr_lines(py: Python<'_>, task: &mut SubagentTask) -> String {
         text.push_str(&tail.join("\n"));
     }
     text
+}
+
+/// A batch that ended early, because an action failed or a question got no
+/// answer: `reply` is about that action alone, and `ran` is what the ones
+/// before it returned. Made a full batch, one result per action, as the
+/// browser's controller does: each one after it says that it was not run, and
+/// why.
+fn each_result(actions: &[Value], ran: Vec<Value>, reply: Value) -> Value {
+    let kind = |action: &Value| action.get("type").cloned().unwrap_or(Value::Null);
+    let status = reply.get("status").cloned().unwrap_or(Value::Null);
+    let mut each = ran;
+    each.push(reply);
+    let at = each.len(); // the action that ended the batch, counted from 1
+    let (not_run, message) = if status == "stopped" {
+        ("stopped", "Stopped by user".to_string())
+    } else {
+        ("not_run", format!("not run - stopped by the failure of action {at} ({}).", py_str_of(&kind(&actions[at - 1]))))
+    };
+    for action in &actions[at..] {
+        each.push(json!({"status": not_run, "action": kind(action), "message": message}));
+    }
+    json!({"status": status, "action": "multiple", "results": each})
 }
 
 /// A subagent's call result once it is done (Python's placeholder patch);

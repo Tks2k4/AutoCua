@@ -119,8 +119,8 @@ const CLI_FALLBACK_CANDIDATES: [(&str, &[&str]); 10] = [
     ("groq", &["qwen3.8-27b"]),
     // Single entry: the openai table holds one model, so a user already on
     // it has nothing to fall back TO and correctly resolves to None.
-    ("openai", &["gpt-6-astra"]),
-    ("openrouter", &["gemini-3.6-flash", "gpt-6-astra"]),
+    ("openai", &["gpt-6.3-astra"]),
+    ("openrouter", &["gemini-3.6-flash", "gpt-6.3-astra"]),
     ("anthropic", &["claude-haiku-4.5", "claude-sonnet-5"]),
     ("google", &["gemini-3.6-flash", "gemini-4-argon"]),
     ("perplexity", &["gemini-3.6-flash", "kimi-k3"]),
@@ -717,8 +717,13 @@ fn tool_calls_to_steps<'py>(
     let actions = PyList::empty(py);
     let calls = PyList::empty(py);
     let rejects = PyList::empty(py);
-    // track = {b: "" for b in (track_params or _TRACK_PARAMS)}
-    let source = or(track_params.unwrap_or_else(|| none(py)), || g(py, "_TRACK_PARAMS"))?;
+    // track = {b: "" for b in (_TRACK_PARAMS if track_params is None else track_params)}
+    // An empty track_params is a set with no notes at all, so only a caller
+    // that passes none gets the old two.
+    let source = match track_params.filter(|given| !given.is_none()) {
+        Some(given) => given,
+        None => g(py, "_TRACK_PARAMS")?,
+    };
     let track = PyDict::new(py);
     for b in comprehension(&source)? {
         track.set_item(b?, "")?;
@@ -728,9 +733,9 @@ fn tool_calls_to_steps<'py>(
     // When the registry has a dedicated notes tool carrying the tracking
     // params (`reasoning`: coder, minion, main driver in quality mode; `memory`:
     // main driver in fast mode), the action tools do NOT, so a malformed call's
-    // "required" list must not name them. A registry without one (older saves
-    // replayed against an old map) still carries them on every call. Read off
-    // the defaults map, which is per registry.
+    // "required" list must not name them. A registry without one (older saves replayed against an old map)
+    // still carries them on every call. Read off the defaults map, which is
+    // per registry.
     // notes_on_own_tool = any(n in dm and set(track) <= set(dm[n]) for n in NOTE_TOOLS)
     let any = g(py, "any")?;
     let held_dm = dm.clone().unbind();
@@ -1005,7 +1010,7 @@ fn thinking_levels(py: Python<'_>) -> PyResult<Obj<'_>> {
 
 /// A model's levels in thinking.json; None when the file, the provider or
 /// the model is not there.
-fn listed_levels(py: Python<'_>, provider: &str, model: &str) -> Option<Vec<String>> {
+pub fn listed_levels(py: Python<'_>, provider: &str, model: &str) -> Option<Vec<String>> {
     let table = thinking_levels(py).ok()?;
     table.get_item(provider).ok()?.get_item(model).ok()?.extract::<Vec<String>>().ok()
 }
@@ -1110,7 +1115,7 @@ fn apply_thinking(py: Python<'_>, provider: &Obj<'_>) -> PyResult<()> {
 /// "medium" on Ollama, "low" elsewhere: each of them turns it on. Bedrock's
 /// Claude thinks (adaptive) at every level but off. The keys are put back
 /// as the table had them first, so a level never leaves one behind.
-fn write_level(py: Python<'_>, provider: &str, model: &str, entry: &Bound<'_, PyDict>, level: &str) -> PyResult<()> {
+pub fn write_level(py: Python<'_>, provider: &str, model: &str, entry: &Bound<'_, PyDict>, level: &str) -> PyResult<()> {
     let field = match provider {
         "google" => "thinking_level",
         "openai" => "reasoning_effort",
